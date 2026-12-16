@@ -17,7 +17,8 @@ import { buildTryonPrompt, filterCostumeItems } from '../src/client/costumeHelpe
 import { buildEasyWritingPrompt, countWritingWords, EASY_WRITING_MODES } from '../src/client/easyWritingHelpers.js';
 import { buildOpenMotionPrompt, OPENMOTION_MODES } from '../src/client/openmotionHelpers.js';
 import { cloneWorkflow, compileFullWorkflowPrompt, compileStepPrompt, createBlankWorkflow, defaultWorkflows, loadWorkflows, moveWorkflowStep, workflowProgress } from '../src/client/workflowData.js';
-import { hasDesktopBrowser, resolveWebCommand, safeWorkrallyUrl, shouldNavigateInPlace } from '../src/client/webHome.js';
+import { hasDesktopBrowser, openAuthorizeUrl, resolveWebCommand, safeWorkrallyUrl, shouldNavigateInPlace } from '../src/client/webHome.js';
+import { loginAccount, reloginAccount } from '../src/client/store.js';
 import { normalizeEasyWritingPort, probeEasyWritingLocal } from '../lib/easyWriting.js';
 import { extractDatasetArray, loadNvzhuangLibrary, normalizeNvzhuangItems, resetNvzhuangCache } from '../lib/nvzhuang.js';
 import { listOpenMotionSkills, normalizeOpenMotionPort, probeOpenMotionStudio, readOpenMotionSkill } from '../lib/openmotion.js';
@@ -391,4 +392,37 @@ test('灵感草稿：与开放平台页复制格式一致，去掉统一引导�
   });
   assert.equal(draft, '请用 WorkRally 生成：游乐园定格\n\nReference media:\n- [Reference 1](https://zenvideo.gtimg.com/a.png)\n- [Reference 2](https://zenvideo.gtimg.com/b.png)\n\n镜头一');
   assert.equal(ideaDraft({ title: 'T', images: [], prompt: 'P' }), '请用 WorkRally 生成：T\n\nP');
+});
+
+test('前端授权打开：只允许 WorkRally HTTPS 链接，透传 openInClient 并处理弹窗拦截', async () => {
+  const opened = [];
+  const win = {
+    open(url, target, features) {
+      opened.push({ url, target, features });
+      return { closed: false };
+    },
+  };
+  assert.equal(openAuthorizeUrl('https://workrally.qq.com/zenstudio/oauth/authorize?state=1', win), true);
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].target, '_blank');
+  assert.equal(opened[0].features, 'noopener,noreferrer');
+
+  assert.equal(openAuthorizeUrl('https://evil.example.com/oauth', win), false);
+  assert.equal(openAuthorizeUrl('http://workrally.qq.com/oauth', win), false);
+  assert.equal(openAuthorizeUrl('javascript:alert(1)', win), false);
+  assert.equal(opened.length, 1);
+
+  assert.equal(openAuthorizeUrl('https://workrally.qq.com/oauth', { open: () => null }), false);
+
+  const requests = [];
+  const mockFetch = async (url, init) => {
+    requests.push({ url, body: JSON.parse(init.body) });
+    return { ok: true, status: 200, json: async () => ({ status: 'authorizing', openInClient: true, authorizeUrl: 'https://workrally.qq.com/oauth' }) };
+  };
+  await loginAccount({ openInClient: true, fetchImpl: mockFetch });
+  await reloginAccount({ openInClient: false, fetchImpl: mockFetch });
+  assert.deepEqual(requests, [
+    { url: '/workrally/account/login', body: { openInClient: true } },
+    { url: '/workrally/account/relogin', body: { openInClient: false } },
+  ]);
 });

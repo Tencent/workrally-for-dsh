@@ -171,7 +171,13 @@ window.fetch = async (url) => {
     return { ok: true, status: 200, json: async () => ({ items: ideas }) };
   }
   if (String(url).startsWith('/workrally/account/login')) {
-    studio.connection = { ...studio.connection, status: 'authorizing', message: '已在浏览器打开 WorkRally 登录页，完成授权后会自动连接。' };
+    studio.connection = {
+      ...studio.connection,
+      status: 'authorizing',
+      message: '请点击打开 WorkRally 授权页，完成授权后会自动连接。',
+      authorizeUrl: 'https://workrally.qq.com/zenstudio/oauth/authorize?state=preview',
+      openInClient: true,
+    };
   }
   const body = String(url).startsWith('/workrally/studio') ? studio : studio.connection;
   return { ok: true, status: 200, json: async () => body, blob: async () => new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])]) };

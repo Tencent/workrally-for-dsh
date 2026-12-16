@@ -5,7 +5,7 @@
  */
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { createAccount } from './account.js';
+import { CALLBACK_PATH, callbackPage, createAccount } from './account.js';
 import { getStudio, loadDesk, observeToolResult, refreshTasks, stopDesk } from './desk.js';
 import {
   configureGalleryFiles,
@@ -159,16 +159,37 @@ const proxyMedia = async (res, target) => {
   }
 };
 
-/** 路由处理器。所有路由先过宿主准入，再按会话过滤数据。 */
+/** 路由处理器。OAuth 回调依赖一次性 state + PKCE 自行验签，其余路由先过宿主准入再按会话过滤数据。 */
 export const createStudioHandler = ctx => async (req, res) => {
   const url = new URL(req.url || '/', 'http://127.0.0.1');
   const method = (req.method || 'GET').toUpperCase();
+  if (method === 'GET' && url.pathname === CALLBACK_PATH) {
+    const outcome = typeof ctx.account?.handleCallback === 'function'
+      ? ctx.account.handleCallback(url)
+      : { status: 503, html: callbackPage(false, 'WorkRally 登录服务尚未就绪，请返回重试。') };
+    res.writeHead(outcome.status, {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+    });
+    res.end(outcome.html);
+    return;
+  }
   const rejected = await admit(ctx, req);
   if (rejected) {
     sendJson(res, rejected.status, { error: rejected.error });
     return;
   }
   const isJson = String(req.headers?.['content-type'] || '').toLowerCase().startsWith('application/json');
+  const loginOptionsFrom = (body) => {
+    const options = {};
+    if (typeof body?.openInClient === 'boolean') options.openInClient = body.openInClient;
+    const rawOrigin = typeof req.headers?.origin === 'string' && req.headers.origin.trim()
+      ? req.headers.origin.trim()
+      : (typeof body?.callbackBaseUrl === 'string' ? body.callbackBaseUrl.trim() : '');
+    if (rawOrigin) options.callbackBaseUrl = rawOrigin;
+    return options;
+  };
   if (method === 'POST' && url.pathname === '/workrally/account/login') {
     if (!isJson) {
       sendJson(res, 415, { error: 'json required' });
@@ -178,7 +199,8 @@ export const createStudioHandler = ctx => async (req, res) => {
       sendJson(res, 503, { error: 'account unavailable' });
       return;
     }
-    sendJson(res, 200, ctx.account.login());
+    const body = await readBody(req);
+    sendJson(res, 200, await ctx.account.login(loginOptionsFrom(body)));
     return;
   }
   if (method === 'POST' && url.pathname === '/workrally/account/relogin') {
@@ -190,7 +212,8 @@ export const createStudioHandler = ctx => async (req, res) => {
       sendJson(res, 503, { error: 'account unavailable' });
       return;
     }
-    sendJson(res, 200, await ctx.account.relogin());
+    const body = await readBody(req);
+    sendJson(res, 200, await ctx.account.relogin(loginOptionsFrom(body)));
     return;
   }
   if (method === 'POST' && url.pathname === '/workrally/canvases') {
@@ -435,7 +458,13 @@ export const apply = (ctx, config = {}) => {
   }
   configureGalleryFiles(join(home, 'workrally-gallery-files'));
 
-  const account = createAccount({ warn: log });
+  const account = createAccount({
+    warn: log,
+    callbackBaseUrl: config?.oauthCallbackBaseUrl,
+    callbackPort: config?.oauthCallbackPort,
+    openMode: config?.oauthOpenMode,
+    getAdvertisedUrl: () => service(ctx, 'webApp')?.getAdvertisedUrl?.(),
+  });
   const view = hostView(ctx, account);
   setDraftBridgeView(view);
   startDraftBridge(log).catch(() => {});
@@ -447,8 +476,30 @@ export const apply = (ctx, config = {}) => {
     setDraftBridgeView(null);
   }, 'dsh-workrally.stop');
   ctx.effect(() => ctx.on('tools/result', observeToolResult), 'dsh-workrally.observe');
+  const routeHandler = guarded(view, log);
+  // OAuth 重定向从外部授权站顶层跳转到 /workrally/callback，浏览器会带 sec-fetch-site: cross-site。
+  // 在不放宽 Host 可信校验的前提下，仅对 GET /workrally/callback 的匿名顶层导航放行。
+  ctx.effect(() => ctx.on('webserver/authorize', (request, policy) => {
+    if (policy !== 'anonymous' || request?.transport !== 'http') return undefined;
+    if (String(request?.method || '').toUpperCase() !== 'GET') return undefined;
+    if (request?.url?.pathname !== CALLBACK_PATH) return undefined;
+    const headers = request?.headers || {};
+    if (headers['sec-fetch-site'] !== 'cross-site') return undefined;
+    if (headers.origin !== undefined) return undefined;
+    const fetchMode = headers['sec-fetch-mode'];
+    if (fetchMode !== undefined && fetchMode !== 'navigate') return undefined;
+    const connection = service(ctx, 'connection');
+    if (typeof connection?.admit !== 'function') return undefined;
+    const hostCheck = connection.admit({ headers: { host: headers.host } });
+    if (hostCheck?.rejection === 403) return undefined;
+    return { kind: 'allow' };
+  }, { prepend: true }), 'dsh-workrally.callback-authorize');
   ctx.effect(
-    () => ctx.webServer.register({ kind: 'prefix', path: '/workrally', handler: guarded(view, log) }),
+    () => ctx.webServer.register({ kind: 'exact', path: CALLBACK_PATH, auth: 'anonymous', handler: routeHandler }),
+    'dsh-workrally.callback-route',
+  );
+  ctx.effect(
+    () => ctx.webServer.register({ kind: 'prefix', path: '/workrally', handler: routeHandler }),
     'dsh-workrally.route',
   );
 

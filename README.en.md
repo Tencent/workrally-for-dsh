@@ -213,6 +213,27 @@ desktop) and restart DSH so task tracking picks it up:
     serverNames: [workrally, workrally1, my-workrally]
 ```
 
+### Server / Remote Browser OAuth
+
+When running DeepSeek Harness on a headless server and accessing it remotely from a browser (e.g. `https://dsh.example.com`):
+
+- **Zero-config by default**: clicking Login automatically derives `https://<origin>/workrally/callback` from the browser's `Origin` header, opens the OAuth page in the user's browser instead of spawning `xdg-open`, and receives the callback on DSH's own `/workrally/callback` route with no random port or SSH tunnel.
+- **Explicit override** (for reverse-proxy subpaths or custom callback domains): set `oauthCallbackBaseUrl` in `cordis.patch.yml` (or `WORKRALLY_OAUTH_CALLBACK_BASE_URL`):
+
+```yaml
+- id: dsh-workrally
+  name: dsh-workrally
+  config:
+    oauthCallbackBaseUrl: https://dsh.example.com
+    # Optional: auto (default) | client | server
+    oauthOpenMode: auto
+```
+
+Supported environment variables:
+- `WORKRALLY_OAUTH_CALLBACK_BASE_URL`: Custom callback base URL (e.g. `https://dsh.example.com`, normalized to `/workrally/callback`).
+- `WORKRALLY_OAUTH_CALLBACK_PORT`: Optional fixed port for local `127.0.0.1` callback mode.
+- `WORKRALLY_OAUTH_OPEN_MODE`: `auto` | `client` | `server`.
+
 ## Data & privacy
 
 | Data | Location |

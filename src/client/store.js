@@ -104,11 +104,12 @@ export const refreshHostCaches = async ({ fetchImpl = fetch } = {}) => {
   return response.json().catch(() => ({}));
 };
 
-export const reloginAccount = async ({ fetchImpl = fetch } = {}) => {
+export const reloginAccount = async ({ openInClient, fetchImpl = fetch } = {}) => {
+  const payload = typeof openInClient === 'boolean' ? { openInClient } : {};
   const response = await fetchImpl('/workrally/account/relogin', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: '{}',
+    body: JSON.stringify(payload),
   });
   if (!response?.ok) throw new Error(response?.status === 503 ? 'DSH 凭据服务尚未就绪' : `切换账号发起失败（${response?.status || '网络'}）`);
   return response.json();
@@ -121,11 +122,12 @@ export const consumePendingDraft = async ({ fetchImpl = fetch } = {}) => {
   return data?.draft && typeof data.draft.text === 'string' ? data.draft : null;
 };
 
-export const loginAccount = async ({ fetchImpl = fetch } = {}) => {
+export const loginAccount = async ({ openInClient, fetchImpl = fetch } = {}) => {
+  const payload = typeof openInClient === 'boolean' ? { openInClient } : {};
   const response = await fetchImpl('/workrally/account/login', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: '{}',
+    body: JSON.stringify(payload),
   });
   if (!response?.ok) throw new Error(response?.status === 503 ? 'DSH 凭据服务尚未就绪' : `登录发起失败（${response?.status || '网络'}）`);
   return response.json();

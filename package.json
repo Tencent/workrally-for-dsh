@@ -1,6 +1,6 @@
 {
   "name": "dsh-workrally",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "WorkRally 创作工作台：原生 MCP、按需创作技能、任务追踪与会话素材。",
   "type": "module",
   "main": "lib/index.js",

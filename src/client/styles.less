@@ -144,6 +144,32 @@
     line-height: 1.55;
     color: var(--dsw-alias-label-secondary);
   }
+
+  &__actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  &__link {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 28px;
+    padding: 0 12px;
+    border-radius: var(--dsw-radius-sm, 6px);
+    background: var(--dsw-alias-accent, #5468ff);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 500;
+    text-decoration: none;
+    white-space: nowrap;
+
+    &:hover {
+      opacity: 0.9;
+    }
+  }
 }
 
 .wr-section {

@@ -60,7 +60,7 @@ import {
   removeCustomTool,
   upsertCustomTool,
 } from './customWorkbench.js';
-import { resolveWebCommand, safeWorkrallyUrl, WEB_HOME, WEB_PAGES } from './webHome.js';
+import { hasDesktopBrowser, openAuthorizeUrl, resolveWebCommand, safeWorkrallyUrl, WEB_HOME, WEB_PAGES } from './webHome.js';
 
 const POLL_MS = 4000;
 const SESSION_WATCH_MS = 1500;
@@ -186,6 +186,7 @@ const I18N = {
     toastCanvasSynced: (n, added) => (added > 0 ? `已刷新 · 新增 ${added} 个画布（共 ${n} 个）` : `画布已同步最新（共 ${n} 个）`),
     toastCanvasError: '画布刷新失败，请确认已登录 WorkRally',
     toastSwitchStarted: '已在浏览器打开 WorkRally 登录页，请确认要绑定的账号',
+    toastSwitchBlocked: '请点击上方「前往授权」打开 WorkRally 登录页',
     refreshTasks: '刷新进度',
     refreshing: '查询中',
     refreshAll: '刷新全部',
@@ -379,6 +380,7 @@ const I18N = {
     toastCanvasSynced: (n, added) => (added > 0 ? `Refreshed · +${added} new (${n} total)` : `Canvases up to date (${n})`),
     toastCanvasError: 'Failed to refresh canvases',
     toastSwitchStarted: 'Opened WorkRally login in your browser',
+    toastSwitchBlocked: 'Click "Open Login Page" above to authorize WorkRally',
     refreshTasks: 'Refresh',
     refreshing: 'Checking…',
     refreshAll: 'Refresh all',
@@ -553,28 +555,80 @@ const cleanTemplatePrompt = (raw, modality) => {
   return out;
 };
 
-const AccountCard = ({ connection }) => {
+const AccountCard = ({ connection, onConnection }) => {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
+  const [copied, setCopied] = useState(false);
+  const [popupBlocked, setPopupBlocked] = useState(false);
+  useEffect(() => {
+    if (connection?.status === 'connected') {
+      setError('');
+      setPopupBlocked(false);
+    }
+  }, [connection?.status]);
   if (!connection || !LOGIN_STATES.has(connection.status)) return null;
   const authorizing = connection.status === 'authorizing';
+  const clientOpen = Boolean(connection.openInClient);
+  const authUrl = authorizing && clientOpen ? safeWorkrallyUrl(connection.authorizeUrl) : '';
   const login = () => {
     setPending(true);
     setError('');
-    loginAccount()
+    setPopupBlocked(false);
+    const openInClient = !hasDesktopBrowser();
+    loginAccount({ openInClient })
+      .then((next) => {
+        if (next && typeof next === 'object') onConnection?.(next);
+        if (next?.status === 'error') {
+          setError(next.message || '登录发起失败');
+          return;
+        }
+        const url = safeWorkrallyUrl(next?.authorizeUrl);
+        if (next?.openInClient && url && !openAuthorizeUrl(url)) {
+          setPopupBlocked(true);
+        }
+      })
       .catch(err => setError(err?.message || '登录发起失败'))
       .finally(() => setPending(false));
   };
+  const copyAuthUrl = () => {
+    if (!authUrl || !navigator?.clipboard?.writeText) return;
+    navigator.clipboard.writeText(authUrl).then(() => {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    }).catch(() => {});
+  };
+  const desc = error
+    || (popupBlocked ? '浏览器拦截了弹窗，请点击「前往授权」或复制链接在浏览器中打开。' : connection.message);
   return (
     <div className="wrc-banner-pad">
       <div className="wr-account" role="status">
         <div className="wr-account__text">
           <p className="wr-account__title">{authorizing ? '等待浏览器授权' : '登录 WorkRally'}</p>
-          <p className="wr-account__desc">{error || connection.message}</p>
+          <p className="wr-account__desc">{desc}</p>
         </div>
-        <Button variant={authorizing ? 'outline' : 'primary'} size="sm" disabled={pending} onClick={login}>
-          {authorizing ? '重新打开登录页' : connection.status === 'signed-out' ? '登录' : '重新登录'}
-        </Button>
+        <div className="wr-account__actions">
+          {authorizing && authUrl ? (
+            <>
+              <a
+                className="wr-account__link"
+                href={authUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => setPopupBlocked(false)}
+              >
+                前往授权
+              </a>
+              <Button variant="outline" size="sm" onClick={copyAuthUrl}>
+                {copied ? '已复制' : '复制链接'}
+              </Button>
+            </>
+          ) : null}
+          {!(authorizing && authUrl && clientOpen) ? (
+            <Button variant={authorizing ? 'outline' : 'primary'} size="sm" disabled={pending} onClick={login}>
+              {authorizing ? '重新打开登录页' : connection.status === 'signed-out' ? '登录' : '重新登录'}
+            </Button>
+          ) : null}
+        </div>
       </div>
     </div>
   );
@@ -619,12 +673,21 @@ const useStudio = (sid) => {
     };
   }, [sid]);
   const apply = useCallback(studio => setState({ studio, loaded: true, error: '' }), []);
-  return { ...state, apply };
+  const applyConnection = useCallback((connection) => {
+    setState(prev => ({
+      ...prev,
+      studio: {
+        ...prev.studio,
+        connection: { ...(prev.studio.connection || {}), ...connection },
+      },
+    }));
+  }, []);
+  return { ...state, apply, applyConnection };
 };
 
 export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPlaced }) => {
   const sid = useSessionId(sessionId, getSession);
-  const { studio, error, apply } = useStudio(sid);
+  const { studio, error, apply, applyConnection } = useStudio(sid);
   const plaza = usePlaza(true);
 
   const [lang, setLang] = useState(() => (readStorage('wr-lang') === 'en' ? 'en' : 'zh'));
@@ -1313,10 +1376,22 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
     return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
   };
   const switchWorkrallyAccount = () => {
-    reloginAccount()
-      .then(() => {
+    const openInClient = !hasDesktopBrowser();
+    reloginAccount({ openInClient })
+      .then((next) => {
         autoSyncedCanvases.current = false;
-        say(t('toastSwitchStarted'));
+        if (next && typeof next === 'object') applyConnection(next);
+        if (next?.status === 'error') {
+          say(next.message || t('toastCanvasError'));
+          return;
+        }
+        const url = safeWorkrallyUrl(next?.authorizeUrl);
+        if (next?.openInClient && url) {
+          const opened = openAuthorizeUrl(url);
+          say(opened ? t('toastSwitchStarted') : t('toastSwitchBlocked'));
+        } else {
+          say(t('toastSwitchStarted'));
+        }
       })
       .catch(err => say(err?.message || t('toastCanvasError')));
   };
@@ -1985,7 +2060,7 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
 
       <div className="wrc-main">
       <div className="wrc-stage">
-        <AccountCard connection={studio.connection} />
+        <AccountCard connection={studio.connection} onConnection={applyConnection} />
         {(error || refreshError) && (
           <div className="wrc-banner-pad">
             <div className="wr-note" role="status">

@@ -20,6 +20,15 @@ declare module 'dsh-workrally' {
   export interface PluginConfig {
     /** Overrides the MCP connection names used by task tracking. */
     serverNames?: string[];
+    /**
+     * Custom OAuth callback base URL (or full `/workrally/callback` URL) for
+     * remote/server DSH deployments, e.g. `https://dsh.example.com`.
+     */
+    oauthCallbackBaseUrl?: string;
+    /** Optional fixed loopback port when using local `127.0.0.1` OAuth callbacks. */
+    oauthCallbackPort?: number;
+    /** Controls where the OAuth authorize page opens (`auto` | `client` | `server`). */
+    oauthOpenMode?: 'auto' | 'client' | 'server';
   }
 
   /** Plugin identifier declared to DSH / Cordis. */

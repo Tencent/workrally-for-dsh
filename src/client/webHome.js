@@ -75,6 +75,17 @@ export const hasDesktopBrowser = (win = typeof window !== 'undefined' ? window :
   return Boolean(browser && typeof browser.acquire === 'function' && typeof browser.release === 'function');
 };
 
+/** 仅允许在用户浏览器新标签页打开 workrally.qq.com 的 HTTPS 授权链接。 */
+export const openAuthorizeUrl = (value, win = typeof window !== 'undefined' ? window : null) => {
+  const url = safeWorkrallyUrl(value);
+  if (!url || typeof win?.open !== 'function') return false;
+  try {
+    return Boolean(win.open(url, '_blank', 'noopener,noreferrer'));
+  } catch {
+    return false;
+  }
+};
+
 const AUTH_HOSTS = new Set([
   'open.weixin.qq.com',
   'login.work.weixin.qq.com',

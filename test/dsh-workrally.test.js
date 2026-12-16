@@ -8,7 +8,7 @@ import test from 'node:test';
 import { assetsForTask, configureGalleryFiles, configureGalleryStore, downloadGalleryMedia, listGallery, listLineage, loadGallery, pickAssetDownloadUrl, reloadGalleryIfChanged, resetGallery } from '../lib/gallery.js';
 import { registerWorkrallySkills } from '../lib/skills.js';
 import { getStudio, listTasks, loadDesk, observeToolResult, refreshTasks, resetDesk, stopDesk } from '../lib/desk.js';
-import { buildMcpHeaders, createAccount, MCP_USER_AGENT, withUserAgent } from '../lib/account.js';
+import { buildMcpHeaders, createAccount, extractRemoteCallbackUrl, hasHostDesktop, MCP_USER_AGENT, normalizeCallbackPort, normalizeCallbackUrl, normalizeOpenMode, withUserAgent } from '../lib/account.js';
 import { createStudioHandler, isAllowedGalleryMediaUrl } from '../lib/index.js';
 import { listInspiration, parseInspiration, resetInspiration } from '../lib/inspiration.js';
 import { configureAssetFetcher, configureMcp, downloadAssetFile, normalizeCanvasAssets, parseCreatedCanvas, promptForAsset, resolveAssetPlaybackUrl } from '../lib/mcp.js';
@@ -1061,6 +1061,412 @@ test('MCP 重挂先等待旧实例销毁完成；stop 进行中不会泄漏新�
   } finally {
     relogging.stop();
     globalThis.fetch = original;
+  }
+});
+
+test('OAuth 配置规范化：回调基址、端口、打开模式与桌面环境判定', () => {
+  assert.equal(normalizeCallbackUrl(''), '');
+  assert.equal(normalizeCallbackUrl('https://dsh.example.com'), 'https://dsh.example.com/workrally/callback');
+  assert.equal(normalizeCallbackUrl('https://dsh.example.com/'), 'https://dsh.example.com/workrally/callback');
+  assert.equal(normalizeCallbackUrl('https://dsh.example.com/sub/'), 'https://dsh.example.com/sub/workrally/callback');
+  assert.equal(normalizeCallbackUrl('https://dsh.example.com/workrally'), 'https://dsh.example.com/workrally/callback');
+  assert.equal(normalizeCallbackUrl('https://dsh.example.com/workrally/callback'), 'https://dsh.example.com/workrally/callback');
+  assert.equal(normalizeCallbackUrl('https://dsh.example.com/sub/workrally/callback'), 'https://dsh.example.com/sub/workrally/callback');
+  assert.equal(normalizeCallbackUrl('ftp://dsh.example.com'), null);
+  assert.equal(normalizeCallbackUrl('https://user:pass@dsh.example.com'), null);
+  assert.equal(normalizeCallbackUrl('https://dsh.example.com/workrally/callback?x=1'), null);
+  assert.equal(normalizeCallbackUrl('https://dsh.example.com/workrally/callback#frag'), null);
+  assert.equal(normalizeCallbackUrl('not-a-url'), null);
+
+  assert.equal(normalizeCallbackPort(undefined), 0);
+  assert.equal(normalizeCallbackPort(''), 0);
+  assert.equal(normalizeCallbackPort('18765'), 18765);
+  assert.equal(normalizeCallbackPort(0), 0);
+  assert.equal(normalizeCallbackPort(70000), 0);
+  assert.equal(normalizeCallbackPort('abc'), 0);
+
+  assert.equal(normalizeOpenMode(undefined), 'auto');
+  assert.equal(normalizeOpenMode('CLIENT'), 'client');
+  assert.equal(normalizeOpenMode('server'), 'server');
+  assert.equal(normalizeOpenMode('other'), 'auto');
+
+  assert.equal(hasHostDesktop('darwin', {}), true);
+  assert.equal(hasHostDesktop('win32', {}), true);
+  assert.equal(hasHostDesktop('linux', {}), false);
+  assert.equal(hasHostDesktop('linux', { DISPLAY: ':0' }), true);
+  assert.equal(hasHostDesktop('linux', { WAYLAND_DISPLAY: 'wayland-0' }), true);
+});
+
+test('服务版 OAuth：不调用 xdg-open，返回前端授权链接，经 /workrally/callback 完成授权并免宿主页准入', async () => {
+  const original = globalThis.fetch;
+  const opened = [];
+  const registered = [];
+  const tokenCalls = [];
+  let savedGrant = null;
+  let mountedConfig = null;
+
+  globalThis.fetch = async (url, init = {}) => {
+    const target = String(url);
+    if (target.includes('oauth-authorization-server')) {
+      return new Response(JSON.stringify({
+        issuer: 'https://workrally.qq.com/zenstudio/oauth',
+        authorization_endpoint: 'https://workrally.qq.com/zenstudio/oauth/authorize',
+        token_endpoint: 'https://workrally.qq.com/zenstudio/oauth/token',
+        registration_endpoint: 'https://workrally.qq.com/zenstudio/oauth/register',
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (target.endsWith('/register')) {
+      const body = JSON.parse(init.body);
+      registered.push(body);
+      return new Response(JSON.stringify({ client_id: 'cid-web-1' }), {
+        status: 201,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (target.endsWith('/token')) {
+      tokenCalls.push(Object.fromEntries(new URLSearchParams(init.body)));
+      return new Response(JSON.stringify({
+        access_token: 'zoat_web_tok',
+        refresh_token: 'zort_web_ref',
+        expires_in: 3600,
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    throw new Error(`unexpected fetch ${target}`);
+  };
+
+  const account = createAccount({
+    warn() {},
+    callbackBaseUrl: 'https://dsh.example.com',
+    hasDesktop: () => false,
+    openBrowser: url => opened.push(url),
+  });
+
+  try {
+    await account.start({
+      credentials: {
+        readRecord: async () => undefined,
+        modifyRecord: async (_key, fn) => { savedGrant = (await fn())?.payload; },
+      },
+      loader: { import: async () => ({ default() {} }) },
+      plugin(_plugin, cfg) { mountedConfig = cfg; return { dispose() {} }; },
+    });
+    // 服务版启动时不自动触发登录或唤起浏览器
+    assert.equal(account.status().status, 'signed-out');
+    assert.equal(opened.length, 0);
+
+    // 经 HTTP 接口发起登录：需过宿主准入，返回 authorizeUrl 与 openInClient: true
+    const ctx = admittedCtx({ account });
+    const loginRes = await request(ctx, 'POST', '/workrally/account/login', { openInClient: true });
+    assert.equal(loginRes.status, 200);
+    const loginData = loginRes.json();
+    assert.equal(loginData.status, 'authorizing');
+    assert.equal(loginData.openInClient, true);
+    assert.equal(opened.length, 0, '服务版不得调用服务端 openBrowser');
+    assert.ok(loginData.authorizeUrl.startsWith('https://workrally.qq.com/zenstudio/oauth/authorize?'));
+    assert.deepEqual(registered[0].redirect_uris, ['https://dsh.example.com/workrally/callback']);
+
+    const authUrl = new URL(loginData.authorizeUrl);
+    const state = authUrl.searchParams.get('state');
+    assert.equal(authUrl.searchParams.get('redirect_uri'), 'https://dsh.example.com/workrally/callback');
+    assert.ok(state);
+
+    // /workrally/callback 来自外部 OAuth 重定向，无宿主 admit 也能到达
+    const unauthCtx = { connection: { admit: () => ({ rejection: 401 }) }, account };
+
+    // 伪造 state 被拒绝，且不能破坏真实用户的进行中登录
+    const badState = await request(unauthCtx, 'GET', '/workrally/callback?code=fake&state=wrong');
+    assert.equal(badState.status, 400);
+    assert.match(badState.body.toString('utf8'), /校验失败/);
+    assert.equal(account.status().status, 'authorizing');
+
+    // 正确 state + iss 完成回调与换票
+    const okCb = await request(
+      unauthCtx,
+      'GET',
+      `/workrally/callback?code=auth-code-123&state=${encodeURIComponent(state)}&iss=${encodeURIComponent('https://workrally.qq.com/zenstudio/oauth')}`,
+    );
+    assert.equal(okCb.status, 200);
+    assert.match(okCb.body.toString('utf8'), /WorkRally 已连接/);
+
+    // 重放同一个 state 必须拒绝
+    const replay = await request(
+      unauthCtx,
+      'GET',
+      `/workrally/callback?code=auth-code-123&state=${encodeURIComponent(state)}`,
+    );
+    assert.equal(replay.status, 400);
+
+    // 等待后台换票与挂载完成
+    for (let i = 0; i < 40 && account.status().status !== 'connected'; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(account.status().status, 'connected');
+    assert.equal(account.status().authorizeUrl, undefined);
+    assert.equal(tokenCalls.length, 1);
+    assert.equal(tokenCalls[0].code, 'auth-code-123');
+    assert.equal(tokenCalls[0].redirect_uri, 'https://dsh.example.com/workrally/callback');
+    assert.equal(savedGrant?.accessToken, 'zoat_web_tok');
+    assert.equal(mountedConfig?.headers?.Authorization, 'Bearer zoat_web_tok');
+  } finally {
+    account.stop();
+    globalThis.fetch = original;
+  }
+});
+
+test('客户端版 OAuth：本地桌面环境沿用本机浏览器唤起与 127.0.0.1 回调，并支持固定端口', async () => {
+  const original = globalThis.fetch;
+  const opened = [];
+  const registered = [];
+  let mountedConfig = null;
+
+  globalThis.fetch = async (url, init = {}) => {
+    const target = String(url);
+    if (target.includes('oauth-authorization-server')) {
+      return new Response(JSON.stringify({
+        issuer: 'https://workrally.qq.com/zenstudio/oauth',
+        authorization_endpoint: 'https://workrally.qq.com/zenstudio/oauth/authorize',
+        token_endpoint: 'https://workrally.qq.com/zenstudio/oauth/token',
+        registration_endpoint: 'https://workrally.qq.com/zenstudio/oauth/register',
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (target.endsWith('/register')) {
+      registered.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ client_id: 'cid-desktop-1' }), {
+        status: 201,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (target.endsWith('/token')) {
+      return new Response(JSON.stringify({
+        access_token: 'zoat_desktop_tok',
+        refresh_token: 'zort_desktop_ref',
+        expires_in: 3600,
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    throw new Error(`unexpected fetch ${target}`);
+  };
+
+  // 先取一个空闲端口验证 callbackPort 生效
+  const probe = createServer();
+  await new Promise(resolve => probe.listen(0, '127.0.0.1', resolve));
+  const fixedPort = probe.address().port;
+  await new Promise(resolve => probe.close(resolve));
+
+  const account = createAccount({
+    warn() {},
+    callbackPort: fixedPort,
+    hasDesktop: () => true,
+    openBrowser: url => opened.push(url),
+  });
+
+  try {
+    await account.start({
+      credentials: {
+        readRecord: async () => undefined,
+        modifyRecord: async (_key, fn) => fn(),
+      },
+      loader: { import: async () => ({ default() {} }) },
+      plugin(_plugin, cfg) { mountedConfig = cfg; return { dispose() {} }; },
+    });
+    const status = await account.login({ openInClient: false });
+    assert.equal(status.status, 'authorizing');
+    assert.equal(status.openInClient, false);
+    assert.ok(opened.length >= 1, '桌面端应调用宿主 openBrowser');
+    assert.deepEqual(registered[0].redirect_uris, [`http://127.0.0.1:${fixedPort}/callback`]);
+
+    const authUrl = new URL(status.authorizeUrl);
+    const state = authUrl.searchParams.get('state');
+    // 真实请求 127.0.0.1 固定端口回调
+    const cbRes = await original(`http://127.0.0.1:${fixedPort}/callback?code=desk-code&state=${encodeURIComponent(state)}`);
+    assert.equal(cbRes.status, 200);
+
+    for (let i = 0; i < 40 && account.status().status !== 'connected'; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(account.status().status, 'connected');
+    assert.equal(mountedConfig?.headers?.Authorization, 'Bearer zoat_desktop_tok');
+  } finally {
+    account.stop();
+    globalThis.fetch = original;
+  }
+});
+
+test('服务版 OAuth：自定义回调被 WorkRally DCR 拒绝时返回明确错误', async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const target = String(url);
+    if (target.includes('oauth-authorization-server')) {
+      return new Response(JSON.stringify({
+        issuer: 'https://workrally.qq.com/zenstudio/oauth',
+        authorization_endpoint: 'https://workrally.qq.com/zenstudio/oauth/authorize',
+        token_endpoint: 'https://workrally.qq.com/zenstudio/oauth/token',
+        registration_endpoint: 'https://workrally.qq.com/zenstudio/oauth/register',
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({
+      error: 'invalid_client_metadata',
+      error_description: 'redirect_uris must be loopback http URIs or an allowlisted client callback',
+    }), { status: 400, headers: { 'content-type': 'application/json' } });
+  };
+
+  const account = createAccount({
+    warn() {},
+    callbackBaseUrl: 'https://unlisted.example.com',
+    hasDesktop: () => false,
+  });
+
+  try {
+    await account.start({
+      credentials: { readRecord: async () => undefined },
+      loader: { import: async () => ({ default() {} }) },
+      plugin() { return { dispose() {} }; },
+    });
+    const status = await account.login({ openInClient: true });
+    assert.equal(status.status, 'error');
+    assert.match(status.message, /https:\/\/unlisted\.example\.com\/workrally\/callback/);
+    assert.match(status.message, /redirect_uris/);
+  } finally {
+    account.stop();
+    globalThis.fetch = original;
+  }
+});
+
+test('服务版免配置 OAuth：自动从浏览器 Origin 推导回调基址，并替换启动时遗留的本机回环登录', async () => {
+  assert.equal(extractRemoteCallbackUrl('http://127.0.0.1:8765'), '');
+  assert.equal(extractRemoteCallbackUrl('http://localhost:8765'), '');
+  assert.equal(extractRemoteCallbackUrl('https://dsh.example.com'), 'https://dsh.example.com/workrally/callback');
+
+  const original = globalThis.fetch;
+  const registered = [];
+  const opened = [];
+  let mountedConfig = null;
+
+  globalThis.fetch = async (url, init = {}) => {
+    const target = String(url);
+    if (target.includes('oauth-authorization-server')) {
+      return new Response(JSON.stringify({
+        issuer: 'https://workrally.qq.com/zenstudio/oauth',
+        authorization_endpoint: 'https://workrally.qq.com/zenstudio/oauth/authorize',
+        token_endpoint: 'https://workrally.qq.com/zenstudio/oauth/token',
+        registration_endpoint: 'https://workrally.qq.com/zenstudio/oauth/register',
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (target.endsWith('/register')) {
+      registered.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ client_id: `cid-${registered.length}` }), {
+        status: 201,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (target.endsWith('/token')) {
+      return new Response(JSON.stringify({
+        access_token: 'zoat_auto_tok',
+        refresh_token: 'zort_auto_ref',
+        expires_in: 3600,
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    throw new Error(`unexpected fetch ${target}`);
+  };
+
+  // 未显式配置 callbackBaseUrl
+  const account = createAccount({
+    warn() {},
+    hasDesktop: () => false,
+    openBrowser: url => opened.push(url),
+  });
+
+  try {
+    await account.start({
+      credentials: {
+        readRecord: async () => undefined,
+        modifyRecord: async (_key, fn) => fn(),
+      },
+      loader: { import: async () => ({ default() {} }) },
+      plugin(_plugin, cfg) { mountedConfig = cfg; return { dispose() {} }; },
+    });
+    // 等待启动时默认的 loopback 准备完毕
+    await new Promise(resolve => setTimeout(resolve, 25));
+
+    // 远程浏览器带着 Origin 请求登录，自动切换到该域名 /workrally/callback
+    const ctx = admittedCtx({ account });
+    const loginRes = await request(
+      ctx,
+      'POST',
+      '/workrally/account/login',
+      { openInClient: true },
+      { origin: 'https://remote.example.com' },
+    );
+    assert.equal(loginRes.status, 200);
+    const loginData = loginRes.json();
+    assert.equal(loginData.status, 'authorizing');
+    assert.equal(loginData.openInClient, true);
+    assert.equal(opened.length, 0);
+    const authUrl = new URL(loginData.authorizeUrl);
+    assert.equal(authUrl.searchParams.get('redirect_uri'), 'https://remote.example.com/workrally/callback');
+    assert.deepEqual(registered.at(-1).redirect_uris, ['https://remote.example.com/workrally/callback']);
+
+    const state = authUrl.searchParams.get('state');
+    const cbRes = await request(
+      { connection: { admit: () => ({ rejection: 401 }) }, account },
+      'GET',
+      `/workrally/callback?code=auto-code&state=${encodeURIComponent(state)}`,
+    );
+    assert.equal(cbRes.status, 200);
+
+    for (let i = 0; i < 40 && account.status().status !== 'connected'; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(account.status().status, 'connected');
+    assert.equal(mountedConfig?.headers?.Authorization, 'Bearer zoat_auto_tok');
+  } finally {
+    account.stop();
+    globalThis.fetch = original;
+  }
+});
+
+test('服务版自动识别 webApp.getAdvertisedUrl 与 DSH_WEB_URL：dsh web --public-url 启动时免额外配置即可走远程回调', async () => {
+  const originalEnv = process.env.DSH_WEB_URL;
+  const originalFetch = globalThis.fetch;
+  delete process.env.DSH_WEB_URL;
+  const registered = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const target = String(url);
+    if (target.includes('oauth-authorization-server')) {
+      return new Response(JSON.stringify({
+        issuer: 'https://workrally.qq.com/zenstudio/oauth',
+        authorization_endpoint: 'https://workrally.qq.com/zenstudio/oauth/authorize',
+        token_endpoint: 'https://workrally.qq.com/zenstudio/oauth/token',
+        registration_endpoint: 'https://workrally.qq.com/zenstudio/oauth/register',
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    registered.push(JSON.parse(init.body));
+    return new Response(JSON.stringify({ client_id: 'cid-dsh-web' }), {
+      status: 201,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+  const account = createAccount({
+    warn() {},
+    getAdvertisedUrl: () => 'https://dsh-web.example.com/ui/',
+    hasDesktop: () => false,
+    openBrowser() { throw new Error('不应调用宿主浏览器'); },
+  });
+  try {
+    await account.start({
+      credentials: { readRecord: async () => undefined },
+      loader: { import: async () => ({ default() {} }) },
+      plugin() { return { dispose() {} }; },
+    });
+    assert.equal(account.status().status, 'signed-out');
+    const status = await account.login({ openInClient: true });
+    assert.equal(status.status, 'authorizing');
+    assert.equal(status.openInClient, true);
+    assert.deepEqual(registered[0].redirect_uris, ['https://dsh-web.example.com/ui/workrally/callback']);
+  } finally {
+    account.stop();
+    globalThis.fetch = originalFetch;
+    if (originalEnv === undefined) delete process.env.DSH_WEB_URL;
+    else process.env.DSH_WEB_URL = originalEnv;
   }
 });
 

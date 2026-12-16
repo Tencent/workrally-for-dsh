@@ -184,6 +184,27 @@ dsh-workrally/
     serverNames: [workrally, workrally1, my-workrally]
 ```
 
+### 服务版 / 远程浏览器登录配置
+
+在无桌面环境的 Linux 服务器部署 DeepSeek Harness 并通过远程浏览器（如 `https://dsh.example.com`）访问时：
+
+- **默认免配置**：点击「登录」时，插件会自动从浏览器的 `Origin` 推导回调地址为 `https://<当前访问域名>/workrally/callback`，改由前端打开授权页，无需随机端口或 SSH 隧道。
+- **显式覆盖**（适用于反向代理子路径或自定义回调域名）：可在 `cordis.patch.yml` 中指定 `oauthCallbackBaseUrl`（或环境变量 `WORKRALLY_OAUTH_CALLBACK_BASE_URL`）：
+
+```yaml
+- id: dsh-workrally
+  name: dsh-workrally
+  config:
+    oauthCallbackBaseUrl: https://dsh.example.com
+    # 可选：auto（默认）| client（仅前端打开）| server（宿主打开）
+    oauthOpenMode: auto
+```
+
+也支持环境变量：
+- `WORKRALLY_OAUTH_CALLBACK_BASE_URL`：自定义回调基址（如 `https://dsh.example.com`，自动拼接 `/workrally/callback`）。
+- `WORKRALLY_OAUTH_CALLBACK_PORT`：本机回环模式下的可选固定端口。
+- `WORKRALLY_OAUTH_OPEN_MODE`：`auto` | `client` | `server`。
+
 ## 数据与隐私
 
 | 数据 | 位置 |
