@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: WorkRally product support
+    url: https://workrally.qq.com
+    about: Issues with the WorkRally cloud service (quota, account, platform content) are not tracked here.
+  - name: Security report
+    url: https://github.com/Tencent/workrally-for-dsh/security/advisories/new
+    about: Please use private vulnerability reporting for security issues.

@@ -1,0 +1,6 @@
+# WorkRally MCP 随插件注册：在工作台登录一次，令牌存入 DSH 凭据存储并自动续期。
+- insert:
+    - id: dsh-workrally
+      name: dsh-workrally
+      config:
+        serverNames: [workrally, workrally1]

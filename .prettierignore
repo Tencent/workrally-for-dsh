@@ -1,0 +1,15 @@
+lib/
+node_modules/
+.opensource-mirror/
+*.tgz
+dist/
+coverage/
+# Legal text: do not let Prettier reflow.
+LICENSE
+THIRD_PARTY_NOTICES.md
+# Bundled snapshots: formatted by their upstream owners, keep as-is.
+assets/manju-skills/
+assets/openmotion-skills/
+skills/short-drama-script-authoring/references/source/
+# Large auto-generated client data
+src/client/studioData.js

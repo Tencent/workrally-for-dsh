@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Default: least privilege.
+permissions:
+  contents: read
+
+# Avoid wasting CI time on duplicate runs for the same PR.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint & Format
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # NOTE: for defense-in-depth consider pinning third-party actions to a
+      # full commit SHA (e.g. actions/checkout@<40-hex-sha>).
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.9.0'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: ESLint
+        run: npm run lint
+      # NOTE: Prettier `format:check` is intentionally not wired into CI yet.
+      # Run `npm run format` once as a dedicated "code-style baseline" commit
+      # before enforcing it here, so Prettier's one-shot rewrite does not
+      # pollute every subsequent diff.
+
+  build-and-test:
+    name: Build & Test (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['24.9.0', '24.x']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build (with client contract check)
+        run: npm run check
+
+      - name: Unit tests
+        run: node --test test/*.test.js
+
+      - name: Preflight (offline mode)
+        run: npm run preflight:offline

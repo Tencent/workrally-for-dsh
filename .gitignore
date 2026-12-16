@@ -1,0 +1,38 @@
+# Build output
+/lib/
+/.npm-release/
+/.opensource-mirror/
+
+# Dependencies
+node_modules/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Python
+__pycache__/
+*.pyc
+
+# Editors / IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Local env / secrets
+.env
+.env.local
+.env.*.local
+
+# Skill font artifacts (installed on demand)
+/skills/**/fonts/*.ttf
+/skills/**/fonts/*.otf
+/skills/**/fonts/*.ttc
+/skills/**/fonts/*.woff2
