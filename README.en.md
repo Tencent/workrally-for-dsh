@@ -53,8 +53,8 @@ templates.
 dsh plugin --profile desktop add dsh-workrally
 ```
 
-Requires DeepSeek Harness `>=0.3.0-rc.1 <0.4.0-0`.
-The DSH loader accepts prereleases in that range (e.g. `0.3.1-rc.1`),
+Requires DeepSeek Harness `>=0.3.0-rc.1`.
+The DSH loader accepts prereleases in that range (e.g. `0.4.0-rc.1`),
 though npm's default peer dependency checks may warn about them.
 Fully quit and relaunch DSH after installation.
 

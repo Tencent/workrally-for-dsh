@@ -45,8 +45,8 @@ WorkRally × DeepSeek Harness — 面向 AI Agent 的一站式 AIGC 漫剧 / 短
 dsh plugin --profile desktop add dsh-workrally
 ```
 
-支持 DeepSeek Harness `>=0.3.0-rc.1 <0.4.0-0`。
-DSH 加载器接受范围内的预发布版（如 `0.3.1-rc.1`），但 npm 默认的 peer 依赖检查可能会对这类版本发出警告。
+支持 DeepSeek Harness `>=0.3.0-rc.1`。
+DSH 加载器接受范围内的预发布版（如 `0.4.0-rc.1`），但 npm 默认的 peer 依赖检查可能会对这类版本发出警告。
 装好后完全退出 DSH 再重新打开。
 
 > macOS 上如果找不到 `dsh` 命令，用应用内置的路径：

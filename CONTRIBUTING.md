@@ -11,7 +11,7 @@
 ### 开发环境
 
 - Node.js `>= 24.9.0`
-- DeepSeek Harness `>=0.3.0-rc.1 <0.4.0-0`
+- DeepSeek Harness `>=0.3.0-rc.1`
 
 ```bash
 git clone https://github.com/Tencent/workrally-for-dsh.git
@@ -50,7 +50,7 @@ Thank you for considering contributing to `dsh-workrally`.
 ### Development Environment
 
 - Node.js `>= 24.9.0`
-- DeepSeek Harness `>=0.3.0-rc.1 <0.4.0-0`
+- DeepSeek Harness `>=0.3.0-rc.1`
 
 ```bash
 git clone https://github.com/Tencent/workrally-for-dsh.git

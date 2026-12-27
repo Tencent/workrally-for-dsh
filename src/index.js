@@ -33,8 +33,9 @@ import { registerWorkrallySkills } from './skills.js';
 export const name = 'dsh-workrally';
 /**
  * 路由直接用到的宿主服务。
- * DSH 0.3 的 connection.admit() 会读取 connection.authentication，
+ * connection.admit() 会读取 connection.authentication，
  * Cordis 按调用方上下文解析；这里不注入的话，准入抛错，所有接口都会变成 HTTP 500。
+ * DSH 0.4 起推荐写成 connection:authentication，运行时仍接受点号，0.3 也只认点号，所以保留点号。
  */
 export const inject = ['webServer', 'connection', 'connection.authentication'];
 
