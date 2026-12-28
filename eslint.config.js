@@ -1,6 +1,7 @@
 // Flat config (ESLint v9+). 入门级规则，避免对现有代码做破坏性改写。
 import js from '@eslint/js';
 import globals from 'globals';
+import react from 'eslint-plugin-react';
 import reactHooks from 'eslint-plugin-react-hooks';
 
 export default [
@@ -37,21 +38,24 @@ export default [
           ignoreRestSiblings: true,
         },
       ],
-      // 大量浏览器全局 / React globals 已通过 languageOptions 声明，避免 base 规则误报
-      'no-undef': 'off',
+      'no-undef': 'error',
       // 允许 console / 空块里 fall-through
       'no-console': 'off',
     },
   },
   {
     // client 子目录是 React（flat config 下独立声明 plugin + 规则）
-    files: ['src/client/**/*.js'],
+    files: ['src/client/**/*.js', 'scripts/preview/**/*.js'],
     plugins: {
+      react,
       'react-hooks': reactHooks,
     },
     rules: {
+      'react/jsx-uses-react': 'error',
+      'react/jsx-uses-vars': 'error',
+      'react/jsx-no-undef': 'error',
       'react-hooks/rules-of-hooks': 'error',
-      'react-hooks/exhaustive-deps': 'off',
+      'react-hooks/exhaustive-deps': 'error',
     },
   },
 ];

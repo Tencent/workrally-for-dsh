@@ -17,7 +17,7 @@ const LEAD = /^(?:请)?(?:帮我)?(?:打开|进入|前往|去|跳到|跳转|转�
 export const safeWorkrallyUrl = (value) => {
   try {
     const url = new URL(String(value || '').trim());
-    if (url.protocol !== 'https:' || url.hostname !== 'workrally.qq.com') return '';
+    if (url.protocol !== 'https:' || url.hostname !== 'workrally.qq.com' || url.port || url.username || url.password) return '';
     return url.toString();
   } catch {
     return '';

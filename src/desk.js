@@ -17,17 +17,19 @@ const REFRESH_LIMIT = 30;
 const REFRESH_TIMEOUT_MS = 20000;
 const tasks = [];
 const refreshing = new Map();
-const controllers = new Set();
+const taskIndex = new Map();
+const lastRefresh = new WeakMap();
+let refreshRound = 0;
 let storeFile = null;
 let writable = true;
 
 const clone = value => JSON.parse(JSON.stringify(value ?? null));
-const keyOf = (sessionId, serverName, taskId) => `${sessionId}\u0000${serverName}\u0000${taskId}`;
+const keyOf = (sessionId, serverName, taskId) => JSON.stringify([sessionId, serverName, taskId]);
 const recordKey = task => keyOf(task.sessionId, task.serverName, task.taskId);
 const defaultStoreFile = () => join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'workrally-tasks-v1.json');
 const saveTasks = () => { if (writable) writeStore(storeFile, { version: 1, tasks }); };
 const shortError = value => String(value instanceof Error ? value.message : value || '').replace(/\s+/g, ' ').trim().slice(0, 300);
-const findTask = (sessionId, serverName, taskId) => tasks.find(task => recordKey(task) === keyOf(sessionId, serverName, taskId));
+const findTask = (sessionId, serverName, taskId) => taskIndex.get(keyOf(sessionId, serverName, taskId));
 
 export const configureDesk = (options = {}) => {
   if (options.file) storeFile = options.file;
@@ -35,33 +37,33 @@ export const configureDesk = (options = {}) => {
 };
 
 export const resetDesk = () => {
+  stopDesk();
   tasks.length = 0;
-  refreshing.clear();
+  taskIndex.clear();
 };
 
 /** 重启后保留运行中的任务；损坏或未来版本的清单只读，不覆盖。 */
 export const loadDesk = (file) => {
   storeFile = file || storeFile || defaultStoreFile();
-  tasks.length = 0;
+  resetDesk();
   writable = true;
   if (!existsSync(storeFile)) return;
   try {
     const raw = JSON.parse(readFileSync(storeFile, 'utf8'));
     if (raw?.version !== 1 || !Array.isArray(raw.tasks)) throw new Error('不支持的任务清单版本');
-    const seen = new Set();
     for (const task of raw.tasks) {
       if (typeof task?.taskId !== 'string' || typeof task.sessionId !== 'string' || typeof task.serverName !== 'string') continue;
       const key = recordKey(task);
-      if (seen.has(key)) continue;
-      seen.add(key);
+      if (taskIndex.has(key)) continue;
       tasks.push({
         ...task,
         id: String(task.id || randomUUID()),
         status: STATUSES.has(task.status) ? task.status : 'unknown',
-        progress: Number.isFinite(task.progress) ? task.progress : 0,
+        progress: task.status === 'success' ? 100 : Number.isFinite(task.progress) ? Math.max(0, Math.min(100, task.progress)) : 0,
         error: typeof task.error === 'string' ? task.error : '',
         sources: Array.isArray(task.sources) ? task.sources : [],
       });
+      taskIndex.set(key, tasks.at(-1));
     }
   } catch (error) {
     writable = false;
@@ -129,10 +131,24 @@ const parseArgs = (value) => {
 
 /** 只清理已结束的旧任务，运行中的任务永不被容量限制丢弃。 */
 const prune = (sessionId) => {
-  const drop = task => tasks.splice(tasks.indexOf(task), 1);
+  if (tasks.length <= MAX_PER_SESSION) return;
   const own = tasks.filter(task => task.sessionId === sessionId);
-  if (own.length > MAX_PER_SESSION) own.filter(task => TERMINAL.has(task.status)).slice(MAX_PER_SESSION - own.length).forEach(drop);
-  if (tasks.length > MAX_TASKS) tasks.filter(task => TERMINAL.has(task.status)).slice(MAX_TASKS - tasks.length).forEach(drop);
+  const drop = new Set();
+  const trim = (rows, excess) => {
+    for (let i = rows.length - 1; i >= 0 && excess > 0; i--) {
+      const task = rows[i];
+      if (!TERMINAL.has(task.status) || drop.has(task)) continue;
+      drop.add(task);
+      taskIndex.delete(recordKey(task));
+      excess--;
+    }
+  };
+  trim(own, own.length - MAX_PER_SESSION);
+  trim(tasks, tasks.length - MAX_TASKS - drop.size);
+  if (!drop.size) return;
+  let kept = 0;
+  for (const task of tasks) if (!drop.has(task)) tasks[kept++] = task;
+  tasks.length = kept;
 };
 
 const applyNode = (task, node, now) => {
@@ -181,31 +197,36 @@ export const observeToolResult = (exec, result) => {
     const now = new Date().toISOString();
     const touched = new Set();
     if (submit || query) {
-      const argIds = [args.task_id, args.taskId, ...(Array.isArray(args.task_ids) ? args.task_ids : [])].map(idOf).filter(Boolean);
+      let submission;
+      const argIds = new Set([args.task_id, args.taskId, ...(Array.isArray(args.task_ids) ? args.task_ids : [])].map(idOf).filter(Boolean));
       for (const { id, node } of taskNodes(normalized.payloads)) {
-        if (query && !argIds.includes(id) && !findTask(sessionId, tool.serverName, id)) continue;
         let task = findTask(sessionId, tool.serverName, id);
+        if (query && !task && !argIds.has(id)) continue;
         if (!task) {
+          submission ??= submit ? { sources: sourceList(args), params: clone(args) } : { sources: [], params: {} };
           task = {
             id: randomUUID(), taskId: id, serverName: tool.serverName, sessionId, toolName: exec.name,
             prompt: submit && typeof args.prompt === 'string' ? args.prompt : '',
             mediaType: mediaTypeOfTool(tool.action), status: submit ? 'submitted' : 'unknown', progress: 0, error: '',
             model: submit ? String(args.model || args.provider || '') : '', at: now, updatedAt: now,
-            sources: submit ? sourceList(args) : [], params: submit ? clone(args) : {},
+            ...submission,
           };
           tasks.unshift(task);
+          taskIndex.set(recordKey(task), task);
         }
         applyNode(task, node, now);
         touched.add(task);
       }
-      prune(sessionId);
     }
     for (const { taskId } of rememberGeneration(exec.name, args, result, sessionId, { lookup: lookupMeta(sessionId) })) {
       const task = taskId && findTask(sessionId, tool.serverName, taskId);
       if (task) touched.add(task);
     }
     for (const task of touched) settleWithAssets(task, now);
-    if (touched.size) saveTasks();
+    if (touched.size) {
+      prune(sessionId);
+      saveTasks();
+    }
   } catch {
     // 台账失败不能影响原生工具结果。
   }
@@ -235,15 +256,19 @@ export const listTasks = sessionId => typeof sessionId === 'string' && sessionId
 const refreshOne = async (ctx, task, signal) => {
   const request = { serverName: task.serverName, taskId: task.taskId, sessionId: task.sessionId };
   try {
-    const result = await readNativeTask(ctx, request, AbortSignal.any([signal, AbortSignal.timeout(REFRESH_TIMEOUT_MS)]));
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(REFRESH_TIMEOUT_MS)]);
+    const result = await readNativeTask(ctx, request, deadline);
+    deadline.throwIfAborted();
+    if (TERMINAL.has(task.status) && task.status !== 'success') return;
     const normalized = normalizeToolResult(result);
     if (normalized.error) {
+      if (TERMINAL.has(task.status)) return;
       task.refreshError = shortError(normalized.error);
       return;
     }
     const now = new Date().toISOString();
     for (const { id, node } of taskNodes(normalized.payloads)) {
-      if (id === task.taskId) applyNode(task, node, now);
+      if (id === task.taskId && !TERMINAL.has(task.status)) applyNode(task, node, now);
     }
     rememberGeneration(`mcp__${task.serverName}__canvas_get_task`, { task_id: task.taskId }, result, task.sessionId, {
       taskId: task.taskId,
@@ -252,6 +277,7 @@ const refreshOne = async (ctx, task, signal) => {
     settleWithAssets(task, now);
   } catch (error) {
     if (signal.aborted) throw error;
+    if (TERMINAL.has(task.status)) return;
     task.refreshError = shortError(error) || '刷新失败';
   }
 };
@@ -262,28 +288,40 @@ const refreshOne = async (ctx, task, signal) => {
  */
 export const refreshTasks = (ctx, sessionId) => {
   const running = refreshing.get(sessionId);
-  if (running) return running;
+  if (running) return running.job;
   const controller = new AbortController();
-  controllers.add(controller);
-  const queue = tasks
-    .filter(task => task.sessionId === sessionId && !TERMINAL.has(task.status) && /__canvas_/.test(task.toolName))
-    .slice(0, REFRESH_LIMIT);
+  const eligible = tasks.filter(task => task.sessionId === sessionId
+    && !TERMINAL.has(task.status) && /__canvas_/.test(task.toolName));
+  if (!eligible.length) return Promise.resolve();
+  // 超出单次预算时先读最久未查的任务，同轮保留原顺序。
+  if (eligible.length > REFRESH_LIMIT) {
+    eligible.sort((a, b) => (lastRefresh.get(a) || 0) - (lastRefresh.get(b) || 0));
+  }
+  const queue = eligible.slice(0, REFRESH_LIMIT);
+  const round = ++refreshRound;
   const workers = Array.from({ length: Math.min(2, queue.length) }, async () => {
-    while (queue.length && !controller.signal.aborted) await refreshOne(ctx, queue.shift(), controller.signal);
+    while (queue.length && !controller.signal.aborted) {
+      const task = queue.shift();
+      if (TERMINAL.has(task.status)) continue;
+      lastRefresh.set(task, round);
+      await refreshOne(ctx, task, controller.signal);
+    }
   });
   const job = Promise.all(workers).then(() => undefined, (error) => {
     if (!controller.signal.aborted) throw error;
   }).finally(() => {
-    saveTasks();
-    controllers.delete(controller);
+    if (refreshing.get(sessionId)?.controller !== controller) return;
     refreshing.delete(sessionId);
+    prune(sessionId);
+    saveTasks();
   });
-  refreshing.set(sessionId, job);
+  refreshing.set(sessionId, { controller, job });
   return job;
 };
 
 export const stopDesk = () => {
-  for (const controller of controllers) controller.abort();
+  for (const { controller } of refreshing.values()) controller.abort();
+  refreshing.clear();
 };
 
 /** 返回已有记录的会话元数据；标题只在 DSH 会话服务可读时补充。 */

@@ -11,6 +11,7 @@ export const RecipesModal = ({
   onUpsert,
   onRemove,
   onPush,
+  canPlace = true,
   onCopy,
   onInsertToWorkflow,
 }) => {
@@ -198,7 +199,7 @@ export const RecipesModal = ({
             <h3>{recipes.length === 0 ? (lang === 'en' ? 'No saved recipes yet' : '还没有收藏提示词配方') : (lang === 'en' ? 'No matching recipes' : '没有匹配的配方')}</h3>
             <p>
               {recipes.length === 0
-                ? (lang === 'en' ? 'Bookmark any prompt from Templates, Library shots, Media items, or create one above.' : '可以在模版库、片库或媒资详情里点「收藏配方」，或点击上方「新建配方」沉淀常用提示词。')
+                ? (lang === 'en' ? 'Bookmark any prompt from Templates, Library shots, Media items, or create one above.' : '可以在模板库、片库或媒资详情里点「收藏配方」，或点击上方「新建配方」沉淀常用提示词。')
                 : (lang === 'en' ? 'Try clearing the search filter.' : '试试切换标签或清空搜索词。')}
             </p>
           </div>
@@ -223,10 +224,10 @@ export const RecipesModal = ({
                   <button
                     type="button"
                     className="wrc-refresh-btn wrc-btn-primary"
-                    onClick={() => { onPush?.(recipe); onClose(); }}
+                    onClick={() => { if (onPush?.(recipe)) onClose(); }}
                   >
                     <InsertIcon />
-                    <span>{lang === 'en' ? 'Push to Chat' : '推到对话'}</span>
+                    <span>{canPlace ? (lang === 'en' ? 'Add to draft' : '写入草稿') : (lang === 'en' ? 'Copy prompt' : '复制提示词')}</span>
                   </button>
                   <button type="button" className="wrc-refresh-btn" onClick={() => onCopy?.(recipe.prompt)}>
                     <CopyIcon />

@@ -102,19 +102,20 @@ export const probeOpenMotionStudio = async (rawPort = OPENMOTION_DEFAULT_PORT, f
   const studioUrl = `http://127.0.0.1:${port}/`;
   try {
     const response = await fetchImpl(`http://127.0.0.1:${port}/api/health`, {
-      signal: AbortSignal.timeout(1200),
+      redirect: 'error', signal: AbortSignal.timeout(1200),
     });
     if (!response?.ok) {
       return { online: false, port, studioUrl, reason: `HTTP ${response?.status || 0}` };
     }
     const health = await response.json().catch(() => null);
     if (health && health.service === 'motion-preview') {
+      const target = URL.parse(health.studioUrl);
+      const local = target?.protocol === 'http:' && target.hostname === '127.0.0.1'
+        && target.port && !target.username && !target.password;
       return {
         online: true,
         port,
-        studioUrl: typeof health.studioUrl === 'string' && health.studioUrl.startsWith('http://127.0.0.1:')
-          ? health.studioUrl
-          : studioUrl,
+        studioUrl: local ? target.href : studioUrl,
         version: String(health.version || ''),
         ffmpeg: Boolean(health.ffmpeg),
         ready: Boolean(health.ready),

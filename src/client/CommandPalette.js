@@ -6,6 +6,7 @@ export const CommandPalette = ({ open, onClose, lang = 'zh', commands = [] }) =>
   const [query, setQuery] = useState('');
   const [cursor, setCursor] = useState(0);
   const inputRef = useRef(null);
+  const listRef = useRef(null);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -33,6 +34,8 @@ export const CommandPalette = ({ open, onClose, lang = 'zh', commands = [] }) =>
   useEffect(() => {
     if (!open) return undefined;
     const onKey = (event) => {
+      if (event.isComposing || event.defaultPrevented) return;
+      if (event.target !== inputRef.current && (event.key !== 'Escape' || !listRef.current?.parentElement.contains(event.target))) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         onClose();
@@ -52,6 +55,10 @@ export const CommandPalette = ({ open, onClose, lang = 'zh', commands = [] }) =>
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
   }, [open, matched, cursor, onClose]);
+
+  useEffect(() => {
+    listRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
+  }, [cursor, open, query]);
 
   if (!open) return null;
 
@@ -89,14 +96,14 @@ export const CommandPalette = ({ open, onClose, lang = 'zh', commands = [] }) =>
             onChange={(e) => { setQuery(e.target.value); setCursor(0); }}
           />
           {query ? (
-            <button type="button" className="wrc-search-clear" style={{ position: 'static' }} onClick={() => setQuery('')}>
+            <button type="button" aria-label={lang === 'en' ? 'Clear' : '清空'} className="wrc-search-clear" style={{ position: 'static' }} onClick={() => { setQuery(''); inputRef.current?.focus(); }}>
               <CloseIcon />
             </button>
           ) : null}
           <kbd className="wrc-cmd-esc">Esc</kbd>
         </div>
 
-        <div className="wrc-cmd-list" role="listbox">
+        <div ref={listRef} className="wrc-cmd-list" role="listbox">
           {matched.length === 0 ? (
             <p className="wrc-cmd-empty">{lang === 'en' ? 'No matching commands or assets' : '没有匹配的跳转目标或操作'}</p>
           ) : grouped.map(section => (

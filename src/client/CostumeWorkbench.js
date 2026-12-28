@@ -1,10 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 
+import { copyText } from './clipboard.js';
 import { buildTryonPrompt, filterCostumeItems } from './costumeHelpers.js';
 import { CloseIcon, SearchIcon } from './icons.js';
 import { loadNvzhuang } from './store.js';
+import { loadUntilCleanup } from './workbenchRequests.js';
 
 const PAGE_SIZE = 24;
+const EMPTY = { total: 0, categories: [], items: [] };
 
 const LIBS = [
   { id: 'real', label: '写实服装', labelEn: 'Realistic', countHint: 1407 },
@@ -17,21 +20,6 @@ const PORTRAIT_SECS = [
   { id: 'face', label: '脸部特写', labelEn: 'Face Close-up' },
   { id: 'styling', label: '全身造型', labelEn: 'Full Styling' },
 ];
-
-const copyText = (text, onDone) => {
-  if (!text) return;
-  navigator.clipboard?.writeText?.(text).then(onDone).catch(() => {
-    const area = document.createElement('textarea');
-    area.value = text;
-    area.setAttribute('readonly', '');
-    area.style.position = 'fixed';
-    area.style.left = '-9999px';
-    document.body.appendChild(area);
-    area.select();
-    try { if (document.execCommand('copy')) onDone?.(); } catch { /* ignore */ }
-    area.remove();
-  });
-};
 
 const FallbackImg = ({ src, fallbacks = [], alt = '', loading }) => {
   const candidates = useMemo(
@@ -63,7 +51,7 @@ export const CostumeWorkbench = ({ lang = 'zh', onPush, onSay }) => {
   const [query, setQuery] = useState('');
   const [page, setPage] = useState(1);
   const [reloadSeq, setReloadSeq] = useState(0);
-  const [data, setData] = useState({ lib: 'real', total: 0, categories: [], items: [] });
+  const [data, setData] = useState(EMPTY);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [pickedOutfit, setPickedOutfit] = useState(null);
@@ -73,29 +61,17 @@ export const CostumeWorkbench = ({ lang = 'zh', onPush, onSay }) => {
   const cacheRef = useRef(new Map());
 
   useEffect(() => {
-    const cached = cacheRef.current.get(lib);
-    if (cached && cached.items?.length > 0) {
-      setData(cached);
-      setLoading(false);
-      setError('');
-      return undefined;
-    }
-    const ac = new AbortController();
+    if (cacheRef.current.has(lib)) return;
     setLoading(true);
     setError('');
-    loadNvzhuang(lib, { signal: ac.signal })
-      .then((res) => {
-        if (ac.signal.aborted) return;
-        if (res.items?.length > 0) cacheRef.current.set(lib, res);
-        setData(res);
-        setLoading(false);
-      })
-      .catch((err) => {
-        if (ac.signal.aborted || err?.name === 'AbortError') return;
-        setError(err?.message || '服装图库加载失败');
-        setLoading(false);
-      });
-    return () => ac.abort();
+    return loadUntilCleanup(loadNvzhuang, lib, res => {
+      if (res.items.length > 0) cacheRef.current.set(lib, res);
+      setData(res);
+      setLoading(false);
+    }, err => {
+      setError(err?.message || '服装图库加载失败');
+      setLoading(false);
+    });
   }, [lib, reloadSeq]);
 
   useEffect(() => {
@@ -117,20 +93,31 @@ export const CostumeWorkbench = ({ lang = 'zh', onPush, onSay }) => {
   );
 
   const switchLib = (nextLib) => {
-    setLib(nextLib);
+    if (lib !== nextLib) {
+      const cached = cacheRef.current.get(nextLib);
+      setData(cached || EMPTY);
+      setLoading(!cached);
+      setError('');
+      setLib(nextLib);
+    }
     setCat('');
     setSec('');
     setPage(1);
   };
 
+  const isSelected = (item) => {
+    const selected = item.lib === 'portrait' ? pickedModel : pickedOutfit;
+    return selected?.lib === item.lib && selected?.id === item.id;
+  };
+
   const pickItem = (item) => {
-    if (item.lib === 'portrait') {
-      setPickedModel(prev => (prev?.id === item.id ? null : item));
-      onSay?.(lang === 'en' ? `Selected model ${item.id}` : `已选模特 ${item.id}`);
-    } else {
-      setPickedOutfit(prev => (prev?.id === item.id ? null : item));
-      onSay?.(lang === 'en' ? `Selected outfit ${item.id}` : `已选服装 ${item.id}`);
-    }
+    const model = item.lib === 'portrait';
+    const remove = isSelected(item);
+    const select = model ? setPickedModel : setPickedOutfit;
+    select(remove ? null : item);
+    onSay?.(lang === 'en'
+      ? `${remove ? 'Deselected' : 'Selected'} ${model ? 'model' : 'outfit'} ${item.id}`
+      : `${remove ? '已取消' : '已选'}${model ? '模特' : '服装'} ${item.id}`);
   };
 
   const pushSingle = (item) => {
@@ -264,9 +251,7 @@ export const CostumeWorkbench = ({ lang = 'zh', onPush, onSay }) => {
         {!loading && !error && pageItems.length > 0 && (
           <div className="wrc-costume-grid">
             {pageItems.map((item) => {
-              const isPicked = item.lib === 'portrait'
-                ? pickedModel?.id === item.id
-                : pickedOutfit?.id === item.id;
+              const isPicked = isSelected(item);
               return (
                 <article key={`${item.lib}-${item.id}`} className="wrc-costume-card" data-on={isPicked ? '1' : '0'}>
                   <button

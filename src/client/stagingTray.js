@@ -21,11 +21,12 @@ const MODE_GUIDE = {
   },
 };
 
-export const buildTrayPrompt = ({ items = [], mode = 'multi-ref', note = '', lang = 'zh' }) => {
-  if (!Array.isArray(items) || items.length === 0) return '';
+export const buildTrayPrompt = ({ items = [], mode = 'multi-ref', note = '', lang = 'zh' } = {}) => {
+  const refs = Array.isArray(items) ? items.filter(item => item && typeof item === 'object').slice(0, MAX_TRAY_ITEMS) : [];
+  if (!refs.length) return '';
   const locale = lang === 'en' ? 'en' : 'zh';
-  const guide = MODE_GUIDE[locale][mode] || MODE_GUIDE[locale]['multi-ref'];
-  const refLines = items.map((item, idx) => {
+  const guide = MODE_GUIDE[locale][TRAY_MODES.find(item => item.id === mode)?.id || 'multi-ref'];
+  const refLines = refs.map((item, idx) => {
     const label = item.title || item.id || `Ref ${idx + 1}`;
     const extUrl = item.url && /^https?:\/\//i.test(item.url) ? ` — ${item.url}` : '';
     const attachTag = item.attachSrc ? (locale === 'en' ? ' [attached]' : ' [已附图片]') : '';

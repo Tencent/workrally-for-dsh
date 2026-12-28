@@ -1,5 +1,5 @@
 import { Button, StateDot } from '@deepseek-ai/dsh-client-ui-primitives';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import { CostumeWorkbench } from './CostumeWorkbench.js';
 import { CommandPalette } from './CommandPalette.js';
@@ -13,8 +13,10 @@ import { SpecsModal } from './SpecsModal.js';
 import { WorkflowView } from './WorkflowView.js';
 import { loadWorkflows, WORKFLOW_STORAGE_KEY } from './workflowData.js';
 import { hasRecipeByPrompt, loadRecipes, RECIPES_STORAGE_KEY, removeRecipe, upsertRecipe } from './recipes.js';
-import { buildTrayPrompt, MAX_TRAY_ITEMS, TRAY_MODES } from './stagingTray.js';
-import { needsAttention, revisionDraft } from './format.js';
+import { QuickCreate } from './QuickCreate.js';
+import { ReferenceTray, useReferenceTray } from './ReferenceTray.js';
+import { ShotGrid } from './ShotGrid.js';
+import { isInFlight, needsAttention } from './format.js';
 import {
   AudioIcon,
   BackIcon,
@@ -24,7 +26,6 @@ import {
   ChevronLeftIcon,
   ChevronRightIcon,
   CloseIcon,
-  CommandIcon,
   CopyIcon,
   DownloadIcon,
   ExternalIcon,
@@ -44,11 +45,15 @@ import {
   SparklesIcon,
   WorkflowIcon,
 } from './icons.js';
-import { appendDraft, attachToSession } from './place.js';
+import { appendDraft, attachBatchToSession } from './place.js';
+import { copyText as copyClipboard } from './clipboard.js';
+import { useStudio } from './useStudio.js';
 import { usePlaza } from './Plaza.js';
-import { createCanvas, emptyStudio, loadAssetPrompt, loadAssets, loadCanvases, loadStudio, loginAccount, refreshHostCaches, refreshStudio, reloginAccount } from './store.js';
-import { DEFAULT_ACCOUNT_MODELS, DEFAULT_CANVASES, LOGO_DARK, LOGO_LIGHT } from './studioData.js';
-import { hasInFlight, TaskList } from './TaskList.js';
+import { createCanvas, loadAssetPrompt, loadAssets, loadCanvases, loginAccount, reloginAccount } from './store.js';
+import { useSpecs } from './useSpecs.js';
+import { readStorage, writeStorage } from './storage.js';
+import { DEFAULT_CANVASES, LOGO_DARK, LOGO_LIGHT } from './studioData.js';
+import { TaskList } from './TaskList.js';
 import {
   addCatalogTool,
   CUSTOM_CATEGORIES,
@@ -62,7 +67,6 @@ import {
 } from './customWorkbench.js';
 import { hasDesktopBrowser, openAuthorizeUrl, resolveWebCommand, safeWorkrallyUrl, WEB_HOME, WEB_PAGES } from './webHome.js';
 
-const POLL_MS = 4000;
 const SESSION_WATCH_MS = 1500;
 const PLAZA_PAGE = 8;
 const LOGIN_STATES = new Set(['signed-out', 'authorizing', 'expired', 'error']);
@@ -70,17 +74,8 @@ const byTimeDesc = (a, b) => String(b.at || '').localeCompare(String(a.at || '')
 
 /** 只允许在面板里打开 WorkRally 自己的无限画布页。 */
 const safeCanvasUrl = (value, id = '') => {
-  const raw = typeof value === 'string' ? value.trim() : '';
-  if (raw) {
-    try {
-      const url = new URL(raw);
-      if (url.protocol === 'https:' && url.hostname === 'workrally.qq.com' && url.pathname.startsWith('/toolbox/canvas/')) {
-        return url.toString();
-      }
-    } catch {
-      // 非法地址走编号拼接。
-    }
-  }
+  const url = safeWorkrallyUrl(value);
+  if (url && new URL(url).pathname.startsWith('/toolbox/canvas/')) return url;
   return /^[\w-]{1,80}$/.test(id) ? `https://workrally.qq.com/toolbox/canvas/${encodeURIComponent(id)}` : '';
 };
 
@@ -116,7 +111,7 @@ const I18N = {
     fieldVidCount: '条数',
     fieldDraft: '成片',
     fieldErase: '字幕',
-    tabPlaza: '模版库',
+    tabPlaza: '创作与模板',
     tabLibrary: '片库',
     tabCanvases: '画布工程',
     tabAssets: '我的媒资',
@@ -219,15 +214,14 @@ const I18N = {
     assetNoPrompt: '没有提示词',
     assetKindAudio: '音频',
     assetKindModel: '3D',
-    toastAllRefreshed: '已刷新全部内容',
+    toastAllRefreshed: '已请求刷新全部内容',
     collapse: '收起',
     expandCollections: n => `展开全部 ${n} ▾`,
     collapseCollections: '收起合集 ▴',
     prevPage: '上一页',
     nextPage: '下一页',
-    pushToDialog: '推到对话框',
+    pushToDialog: '写入草稿',
     revise: '基于此继续改',
-    place: '放进对话',
     foldersTitle: '素材目录',
     folderAll: '全部素材',
     folderImage: '图片',
@@ -239,11 +233,10 @@ const I18N = {
     eraseKeep: '保留',
     eraseRemove: '抹除',
     secUnit: n => `${n} 秒`,
-    shelfHint: n => `${n} 个模板 · 点击卡片预览，点「推到对话框」直接写入软件对话框`,
     toastImgLocked: '图片节点已锁定',
     toastVidLocked: '视频节点已锁定',
     toastUnlocked: '已解除锁定',
-    toastPushed: '已推送到 DeepSeek 对话框 · ',
+    toastPushed: '已写入草稿 · ',
     toastRevised: '已推入修改意见 · ',
     toastNoSession: '请先在左侧打开或新建一个会话',
     canvasImg: n => `${n} 图`,
@@ -253,17 +246,16 @@ const I18N = {
     plazaSearch: '搜索模板名称、提示词或分类',
     plazaSearchHit: (n, q) => `「${q}」共匹配 ${n} 个模板`,
     plazaEmptySearch: '没有匹配的模板，换个关键词试试',
-    plazaLoading: '正在加载模版库…',
+    plazaLoading: '正在加载模板库…',
     plazaRetry: '重试加载',
     plazaPreview: '详情预览',
     libSearch: '搜索提示词或模型',
-    libTasksTitle: '进行中的任务',
     libShotsTitle: '生成成果',
     libEmptyTitle: '这个对话还没有生成记录',
-    libEmptyDesc: '去模版库挑一个视频/画面灵感，或在对话里直接让 Agent 调用 WorkRally 开始创作。',
+    libEmptyDesc: '从快速创作开始，或选用模板。发送后可在这里查看进度和成果。',
     libEmptySearchTitle: '没有匹配的生成成果',
-    libEmptySearchDesc: '当前筛选或搜索下没有结果，可以切换左侧分类或清除关键词。',
-    libGoPlaza: '逛逛模版库',
+    libEmptySearchDesc: '换个关键词，或清除筛选查看全部成果。',
+    libGoPlaza: '开始创作',
     libGoCanvases: '打开画布工程',
     clearFilter: '清除筛选',
     canvasSearch: '搜索画布名称',
@@ -275,7 +267,6 @@ const I18N = {
     customShowAll: '查看全部',
     assetLoading: '正在读取媒资…',
     assetPreview: '预览',
-    assetPushPrompt: '推提示词到对话',
     assetPrev: '上一项',
     assetNext: '下一项',
     clear: '清空',
@@ -310,7 +301,7 @@ const I18N = {
     fieldVidCount: 'Clips',
     fieldDraft: 'Output',
     fieldErase: 'Subtitles',
-    tabPlaza: 'Templates',
+    tabPlaza: 'Create & templates',
     tabLibrary: 'Library',
     tabCanvases: 'Canvas projects',
     tabAssets: 'My Media',
@@ -413,15 +404,14 @@ const I18N = {
     assetNoPrompt: 'No prompt',
     assetKindAudio: 'Audio',
     assetKindModel: '3D',
-    toastAllRefreshed: 'Everything is refreshed',
+    toastAllRefreshed: 'Refresh requested',
     collapse: 'Collapse',
     expandCollections: n => `Show All ${n} ▾`,
     collapseCollections: 'Show Less ▴',
     prevPage: 'Prev',
     nextPage: 'Next',
-    pushToDialog: 'Push to Chat',
+    pushToDialog: 'Add to draft',
     revise: 'Revise from This',
-    place: 'Add to Chat',
     foldersTitle: 'Folders',
     folderAll: 'All Shots',
     folderImage: 'Images',
@@ -433,11 +423,10 @@ const I18N = {
     eraseKeep: 'Keep',
     eraseRemove: 'Erase',
     secUnit: n => `${n}s`,
-    shelfHint: n => `${n} templates · Click to preview, or Push to Chat directly`,
     toastImgLocked: 'Image node locked',
     toastVidLocked: 'Video node locked',
     toastUnlocked: 'Node unlocked',
-    toastPushed: 'Pushed to DeepSeek chat · ',
+    toastPushed: 'Added to draft · ',
     toastRevised: 'Revision pushed to chat · ',
     toastNoSession: 'Open or create a chat session first',
     canvasImg: n => `${n} img`,
@@ -451,7 +440,6 @@ const I18N = {
     plazaRetry: 'Retry',
     plazaPreview: 'Preview',
     libSearch: 'Search prompts or models',
-    libTasksTitle: 'Active Tasks',
     libShotsTitle: 'Generated Shots',
     libEmptyTitle: 'No shots in this chat yet',
     libEmptyDesc: 'Pick a template to spark an idea, or ask the agent to generate images and videos with WorkRally.',
@@ -469,7 +457,6 @@ const I18N = {
     customShowAll: 'Show all',
     assetLoading: 'Loading media…',
     assetPreview: 'Preview',
-    assetPushPrompt: 'Push Prompt to Chat',
     assetPrev: 'Previous',
     assetNext: 'Next',
     clear: 'Clear',
@@ -482,15 +469,6 @@ const I18N = {
   },
 };
 
-const QUALITY_EN = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'High Pro', max: 'Max' };
-const MODE_EN = {
-  Text: 'Image / Text',
-  FirstLastFrame: 'First-Last Frame',
-  SubjectToVideo: 'Subject Ref',
-  VideoEdit: 'Video Edit',
-  SmartEdit: 'Smart Edit',
-  ExtendVideo: 'Extend Video',
-};
 const COLLECTION_EN = {
   '3zsszfod4t': { title: 'Code to Video', desc: 'From Code to Video' },
   '5119ng2kh2': { title: 'BGM Picks', desc: 'Curated scores across genres' },
@@ -504,36 +482,6 @@ const COLLECTION_EN = {
   'hqlp94g8me': { title: 'Trend Posters', desc: 'Neon, Y2K & graphic layouts' },
   '8b46mkvjkt': { title: 'Cute & Illustrated', desc: 'Stickers, doodles & mascots' },
   'jn653gxa1k': { title: 'Fantasy Worlds', desc: 'Sci-fi, mythic & epic scenes' },
-};
-
-const readStorage = (key, fallback = '') => {
-  try { return window.localStorage.getItem(key) ?? fallback; } catch { return fallback; }
-};
-const writeStorage = (key, val) => {
-  try { window.localStorage.setItem(key, val); } catch { /* ignore */ }
-};
-const readBag = (key) => {
-  try { return JSON.parse(readStorage(key, '{}')) || {}; } catch { return {}; }
-};
-
-const chooseVal = (rows, saved, prefer) => {
-  const vals = rows.map(r => String(typeof r === 'object' ? r.value : r));
-  if (saved != null && vals.includes(String(saved))) return String(saved);
-  if (prefer != null && vals.includes(String(prefer))) return String(prefer);
-  return vals[0] || '';
-};
-
-const modelDisplayName = (name, lang) => {
-  const raw = String(name || '');
-  if (lang !== 'en') return raw;
-  return raw
-    .replace(/季宝/g, 'Jibao ')
-    .replace(/贝宝/g, 'Beibao ')
-    .replace(/美宝/g, 'Meibao ')
-    .replace(/-极速版/g, ' Turbo')
-    .replace(/-样片/g, ' Draft')
-    .replace(/\s+/g, ' ')
-    .trim();
 };
 
 const itemModality = (item) => {
@@ -591,8 +539,7 @@ const AccountCard = ({ connection, onConnection }) => {
       .finally(() => setPending(false));
   };
   const copyAuthUrl = () => {
-    if (!authUrl || !navigator?.clipboard?.writeText) return;
-    navigator.clipboard.writeText(authUrl).then(() => {
+    copyClipboard(authUrl, () => {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     }).catch(() => {});
@@ -634,6 +581,21 @@ const AccountCard = ({ connection, onConnection }) => {
   );
 };
 
+const newBrief = { mode: 'image', text: '' };
+
+const moveTab = event => {
+  const tabs = Array.from(event.currentTarget.querySelectorAll('[role="tab"]'));
+  const current = tabs.indexOf(event.target);
+  if (current < 0 || event.altKey || event.metaKey || event.ctrlKey) return;
+  const next = { ArrowLeft: current - 1, ArrowUp: current - 1, ArrowRight: current + 1,
+    ArrowDown: current + 1, Home: 0, End: tabs.length - 1 }[event.key];
+  if (next === undefined) return;
+  event.preventDefault();
+  const tab = tabs[(next + tabs.length) % tabs.length];
+  tab.focus();
+  tab.click();
+};
+
 const useSessionId = (sessionId, getSession) => {
   const [current, setCurrent] = useState(() => sessionId || getSession?.() || '');
   useEffect(() => {
@@ -647,66 +609,51 @@ const useSessionId = (sessionId, getSession) => {
     const timer = window.setInterval(sync, SESSION_WATCH_MS);
     return () => window.clearInterval(timer);
   }, [sessionId, getSession]);
-  return current;
-};
-
-const useStudio = (sid) => {
-  const [state, setState] = useState({ studio: emptyStudio(), loaded: false, error: '' });
-  useEffect(() => {
-    setState({ studio: emptyStudio(), loaded: false, error: '' });
-    let stopped = false;
-    const controller = new AbortController();
-    const tick = () => {
-      loadStudio(sid, { signal: controller.signal })
-        .then(studio => !stopped && setState({ studio, loaded: true, error: '' }))
-        .catch((error) => {
-          if (stopped || error?.name === 'AbortError') return;
-          setState(prev => ({ ...prev, loaded: true, error: error?.message || '读取失败' }));
-        });
-    };
-    tick();
-    const timer = window.setInterval(() => { if (!document.hidden) tick(); }, POLL_MS);
-    return () => {
-      stopped = true;
-      controller.abort();
-      window.clearInterval(timer);
-    };
-  }, [sid]);
-  const apply = useCallback(studio => setState({ studio, loaded: true, error: '' }), []);
-  const applyConnection = useCallback((connection) => {
-    setState(prev => ({
-      ...prev,
-      studio: {
-        ...prev.studio,
-        connection: { ...(prev.studio.connection || {}), ...connection },
-      },
-    }));
-  }, []);
-  return { ...state, apply, applyConnection };
+  return sessionId || (getSession ? current : '');
 };
 
 export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPlaced }) => {
   const sid = useSessionId(sessionId, getSession);
-  const { studio, error, apply, applyConnection } = useStudio(sid);
-  const plaza = usePlaza(true);
+  const { studio, error, read, busy, applyConnection } = useStudio(sid);
+  const refreshing = Boolean(busy);
+  const refreshingAll = busy === 'all';
+  const plaza = usePlaza();
 
   const [lang, setLang] = useState(() => (readStorage('wr-lang') === 'en' ? 'en' : 'zh'));
   const [theme, setTheme] = useState(() => {
     const saved = readStorage('wr-theme', 'dark');
     return SKIN_IDS.has(saved) ? saved : 'dark';
   });
-  const [view, setView] = useState(() => {
-    const v = readStorage('wr-active-view', 'plaza');
+  const viewKey = variant === 'pane' ? 'wr-active-view-pane' : 'wr-active-view';
+  const defaultView = variant === 'pane' ? 'library' : 'plaza';
+  const [view, selectView] = useState(() => {
+    const v = readStorage(viewKey, defaultView);
     if (v === 'board') return 'canvases';
     if (v === 'edit') return 'web';
-    return ['plaza', 'library', 'canvases', 'assets', 'workflow', 'custom', 'web'].includes(v) ? v : 'plaza';
+    return ['plaza', 'library', 'canvases', 'assets', 'workflow', 'custom', 'web'].includes(v) ? v : defaultView;
   });
+  const setView = useCallback(id => {
+    selectView(id);
+    writeStorage(viewKey, id);
+  }, [viewKey]);
+  const [detailShotId, setDetailShotId] = useState('');
+  const activeTab = useRef(null);
+  const panelRoot = useRef(null);
+  const tabProps = id => ({
+    role: 'tab', 'aria-selected': view === id, 'data-on': view === id ? '1' : '0',
+    tabIndex: view === id ? 0 : -1, ref: view === id ? activeTab : null,
+  });
+  useLayoutEffect(() => {
+    const tab = activeTab.current;
+    if (!tab) return undefined;
+    const reveal = () => tab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    reveal();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(reveal);
+    observer.observe(tab.parentElement);
+    return () => observer.disconnect();
+  }, [view, lang, detailShotId]);
 
-  const imageModels = DEFAULT_ACCOUNT_MODELS.image || [];
-  const videoModes = DEFAULT_ACCOUNT_MODELS.videoModes || [];
-  const imageCounts = DEFAULT_ACCOUNT_MODELS.imageCounts || [1, 2, 3, 4];
-  const videoCounts = DEFAULT_ACCOUNT_MODELS.videoCounts || [1, 2, 3, 4];
-  const videoAspects = DEFAULT_ACCOUNT_MODELS.videoAspects || ['21:9', '16:9', '4:3', '1:1', '3:4', '9:16'];
   const [canvasProjects, setCanvasProjects] = useState(() => DEFAULT_CANVASES.projects || []);
   const [canvasManager, setCanvasManager] = useState(() => DEFAULT_CANVASES.manager || 'https://workrally.qq.com/toolbox/canvas-manager');
   const [canvasAccount, setCanvasAccount] = useState(null);
@@ -728,31 +675,15 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
   const [customTools, setCustomTools] = useState(() => {
     let loaded = loadCustomTools(readStorage(CUSTOM_STORAGE_KEY));
     let changed = false;
-    if (readStorage('wr-custom-seed-nvzhuang-v1') !== '1') {
-      writeStorage('wr-custom-seed-nvzhuang-v1', '1');
-      if (!loaded.some(item => item.id === 'paipiange-nvzhuang')) {
-        loaded = addCatalogTool([], 'paipiange-nvzhuang').concat(loaded);
-        changed = true;
-      }
-    }
-    if (readStorage('wr-custom-seed-manju-v1') !== '1') {
-      writeStorage('wr-custom-seed-manju-v1', '1');
-      if (!loaded.some(item => item.id === 'ai-manju-skills')) {
-        loaded = addCatalogTool([], 'ai-manju-skills').concat(loaded);
-        changed = true;
-      }
-    }
-    if (readStorage('wr-custom-seed-openmotion-v1') !== '1') {
-      writeStorage('wr-custom-seed-openmotion-v1', '1');
-      if (!loaded.some(item => item.id === 'openmotion')) {
-        loaded = addCatalogTool([], 'openmotion').concat(loaded);
-        changed = true;
-      }
-    }
-    if (readStorage('wr-custom-seed-easy-writing-v1') !== '1') {
-      writeStorage('wr-custom-seed-easy-writing-v1', '1');
-      if (!loaded.some(item => item.id === 'easy-writing')) {
-        loaded = addCatalogTool([], 'easy-writing').concat(loaded);
+    for (const [key, id] of [
+      ['nvzhuang', 'paipiange-nvzhuang'], ['manju', 'ai-manju-skills'],
+      ['openmotion', 'openmotion'], ['easy-writing', 'easy-writing'],
+    ]) {
+      const flag = `wr-custom-seed-${key}-v1`;
+      if (readStorage(flag) === '1') continue;
+      writeStorage(flag, '1');
+      if (!loaded.some(item => item.id === id)) {
+        loaded = addCatalogTool([], id).concat(loaded);
         changed = true;
       }
     }
@@ -783,6 +714,10 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
   });
   const [customFormErr, setCustomFormErr] = useState('');
   const autoSyncedCanvases = useRef(false);
+  const canvasRequest = useRef(null);
+  const previousProjects = useRef(canvasProjects);
+  useEffect(() => { previousProjects.current = canvasProjects; }, [canvasProjects]);
+  const creating = useRef(null);
   const [assetItems, setAssetItems] = useState([]);
   const [assetTotal, setAssetTotal] = useState(0);
   const [assetPage, setAssetPage] = useState(1);
@@ -802,50 +737,33 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
   const [assetOpen, setAssetOpen] = useState(null);
   const [promptCopied, setPromptCopied] = useState(false);
 
-  const [imgLocked, setImgLocked] = useState(() => readStorage('wr-lock-image') === '1');
-  const [vidLocked, setVidLocked] = useState(() => readStorage('wr-lock-video') === '1');
-  const [imgFolded, setImgFolded] = useState(() => readStorage('wr-fold-image', variant === 'pane' ? '1' : '0') === '1');
-  const [vidFolded, setVidFolded] = useState(() => readStorage('wr-fold-video', variant === 'pane' ? '1' : '0') === '1');
-
-  const [imgModelId, setImgModelId] = useState(() => {
-    const saved = readStorage('wr-model-image');
-    return (imageModels.find(m => m.id === saved) || imageModels.find(m => m.recommend) || imageModels[0])?.id || '';
-  });
-  const [imgBag, setImgBag] = useState(() => readBag('wr-image-node'));
-
-  const [vidModeKey, setVidModeKey] = useState(() => readBag('wr-video-node').mode || 'Text');
-  const [vidModelId, setVidModelId] = useState(() => readStorage('wr-model-video'));
-  const [vidBag, setVidBag] = useState(() => readBag('wr-video-node'));
-
   const [plazaColId, setPlazaColId] = useState('');
   const [plazaPage, setPlazaPage] = useState(0);
   const [plazaItemId, setPlazaItemId] = useState('');
   const [plazaQuery, setPlazaQuery] = useState('');
   const [plazaDetailItem, setPlazaDetailItem] = useState(null);
   const [plazaPromptCopied, setPlazaPromptCopied] = useState(false);
+  const [brief, setBrief] = useState(newBrief);
+  const [templateEdit, setTemplateEdit] = useState(null);
+  const originalPrompt = plazaDetailItem ? cleanTemplatePrompt(
+    plazaDetailItem.prompt || plazaDetailItem.description || plazaDetailItem.title, itemModality(plazaDetailItem),
+  ) : '';
+  const editedPrompt = templateEdit ?? originalPrompt;
   const plazaAutoPickedRef = useRef(false);
   const [plazaExpanded, setPlazaExpanded] = useState(() => readStorage('wr-plaza-expanded') === '1');
   const [prefsMenuOpen, setPrefsMenuOpen] = useState(false);
   const prefsMenuRef = useRef(null);
   const prefsToggleRef = useRef(null);
-  const [specsEnabled, setSpecsEnabled] = useState(() => readStorage('wr-specs-enabled', '0') === '1');
   const [specsOpen, setSpecsOpen] = useState(false);
   const [recipes, setRecipes] = useState(() => loadRecipes(readStorage(RECIPES_STORAGE_KEY)));
   const [recipesOpen, setRecipesOpen] = useState(false);
-  const [trayItems, setTrayItems] = useState([]);
-  const [trayMode, setTrayMode] = useState('multi-ref');
-  const [trayNote, setTrayNote] = useState('');
-  const [trayPushing, setTrayPushing] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [attachingAssetId, setAttachingAssetId] = useState('');
   const [externalWfId, setExternalWfId] = useState('');
   const [folder, setFolder] = useState('all');
   const [shotQuery, setShotQuery] = useState('');
-  const [selectedShotId, setSelectedShotId] = useState('');
-  const [detailShotId, setDetailShotId] = useState('');
-  const [refreshing, setRefreshing] = useState(false);
-  const [refreshingAll, setRefreshingAll] = useState(false);
-  const [refreshError, setRefreshError] = useState('');
+  const [placing, setPlacing] = useState('');
+  const transfer = useRef(null);
   const [toast, setToast] = useState('');
   const toastTimer = useRef(0);
 
@@ -864,24 +782,29 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
   const t = useCallback(key => I18N[lang]?.[key] ?? I18N.zh[key] ?? key, [lang]);
 
   const refreshCanvases = useCallback((manual = true) => {
+    canvasRequest.current?.abort();
+    const controller = new AbortController();
+    canvasRequest.current = controller;
     setCanvasRefreshing(true);
-    loadCanvases()
-      .then((data) => {
-        if (data.manager) setCanvasManager(data.manager);
-        if (data.account) setCanvasAccount(data.account);
-        setCanvasGroups(Array.isArray(data.groups) ? data.groups : []);
-        setCanvasProjects((prev) => {
-          const prevIds = new Set(prev.map(p => p.id));
-          const next = Array.isArray(data.projects) ? data.projects : [];
-          const added = prevIds.size ? next.filter(p => !prevIds.has(p.id)).length : 0;
-          if (manual) say(t('toastCanvasSynced')(next.length, added));
-          return next;
-        });
+    return loadCanvases({ signal: controller.signal })
+      .then(data => {
+        if (controller.signal.aborted) return;
+        setCanvasManager(safeWorkrallyUrl(data.manager) || DEFAULT_CANVASES.manager);
+        setCanvasAccount(data.account);
+        setCanvasGroups(data.groups);
+        setCanvasProjects(data.projects);
+        if (manual) {
+          const prev = new Set(previousProjects.current.map(p => p.id));
+          const added = prev.size ? data.projects.filter(p => !prev.has(p.id)).length : 0;
+          say(t('toastCanvasSynced')(data.projects.length, added));
+        }
       })
       .catch(() => {
-        if (manual) say(t('toastCanvasError'));
+        if (manual && !controller.signal.aborted) say(t('toastCanvasError'));
       })
-      .finally(() => setCanvasRefreshing(false));
+      .finally(() => {
+        if (!controller.signal.aborted) setCanvasRefreshing(false);
+      });
   }, [say, t]);
 
   const openCanvas = useCallback((project) => {
@@ -889,35 +812,65 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
     if (!url) return;
     setCanvasFrame({ id: project.id || '', title: project.title || t('tabCanvases'), url });
     setView('canvases');
-    writeStorage('wr-active-view', 'canvases');
     setAssetOpen(null);
-  }, [t]);
+  }, [setView, t]);
 
   const makeCanvas = useCallback(() => {
-    if (canvasCreating) return;
+    if (creating.current) return;
+    const request = new AbortController();
+    creating.current = request;
     setCanvasCreating(true);
     const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-    createCanvas({ title: `未命名画布_${stamp}` })
+    createCanvas({ signal: request.signal, title: `未命名画布_${stamp}` })
       .then((project) => {
+        if (request.signal.aborted) return;
+        canvasRequest.current?.abort();
+        setCanvasRefreshing(false);
         const url = safeCanvasUrl(project.url, project.id);
         const next = url ? { ...project, url } : project;
         setCanvasProjects(prev => [next, ...prev.filter(row => row.id !== next.id)]);
         openCanvas(next);
         say(t('toastCanvasCreated'));
       })
-      .catch((error) => say(error?.message || t('toastCanvasCreateError')))
-      .finally(() => setCanvasCreating(false));
-  }, [canvasCreating, openCanvas, say, t]);
+      .catch(error => { if (!request.signal.aborted) say(error?.message || t('toastCanvasCreateError')); })
+      .finally(() => {
+        if (creating.current !== request) return;
+        creating.current = null;
+        setCanvasCreating(false);
+      });
+  }, [openCanvas, say, t]);
 
+  const cancelCanvasRequests = useCallback(() => {
+    canvasRequest.current?.abort();
+    creating.current?.abort();
+    creating.current = null;
+    autoSyncedCanvases.current = false;
+  }, []);
+  useEffect(() => cancelCanvasRequests, [cancelCanvasRequests]);
   useEffect(() => {
-    if (studio.connection?.status !== 'connected') {
-      autoSyncedCanvases.current = false;
+    const status = studio.connection?.status;
+    if (!status) return;
+    if (status !== 'connected') {
+      cancelCanvasRequests();
+      setCanvasRefreshing(false);
+      setCanvasCreating(false);
+      setCanvasManager(DEFAULT_CANVASES.manager);
+      setCanvasAccount(null);
+      setCanvasProjects([]);
+      setCanvasGroups([]);
+      setCanvasFrame(null);
+      setAssetOpen(null);
+      setAssetItems([]);
+      setAssetTotal(0);
+      setAssetError('');
+      setAssetCanvas('');
+      setAssetPage(1);
       return;
     }
     if (autoSyncedCanvases.current) return;
     autoSyncedCanvases.current = true;
     refreshCanvases(false);
-  }, [studio.connection?.status, refreshCanvases]);
+  }, [studio.connection?.status, cancelCanvasRequests, refreshCanvases]);
 
   useEffect(() => {
     if (studio.connection?.status !== 'connected') {
@@ -934,12 +887,15 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
       signal: controller.signal,
     })
       .then((data) => {
+        if (controller.signal.aborted) return;
+        const last = Math.max(1, Math.ceil(data.total / 24));
+        if (!data.assets.length && assetPage > last) setAssetPage(last);
         setAssetItems(data.assets);
         setAssetTotal(data.total);
         setAssetError('');
       })
       .catch((error) => {
-        if (error?.name === 'AbortError') return;
+        if (controller.signal.aborted || error?.name === 'AbortError') return;
         setAssetError(error?.message || '媒资读取失败');
       })
       .finally(() => {
@@ -952,6 +908,9 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
 
   useEffect(() => {
     const onCmdKey = (event) => {
+      if (event.defaultPrevented || event.isComposing || !panelRoot.current) return;
+      if (!panelRoot.current.contains(event.target) && event.target !== document.body) return;
+      if (event.target === document.body && panelRoot.current !== document.querySelector('.wrc')) return;
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault();
         setPrefsMenuOpen(false);
@@ -1012,8 +971,9 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
   useEffect(() => {
     if (!plazaDetailItem) return undefined;
     setPlazaPromptCopied(false);
+    setTemplateEdit(null);
     const onKey = (event) => {
-      if (event.key === 'Escape') setPlazaDetailItem(null);
+      if (event.key === 'Escape' && !event.isComposing) setPlazaDetailItem(null);
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
@@ -1033,115 +993,44 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
     return () => controller.abort();
   }, [assetOpen]);
 
-  // Derived Image Model Options
-  const currentImgModel = useMemo(
-    () => imageModels.find(m => m.id === imgModelId) || imageModels[0],
-    [imageModels, imgModelId],
-  );
-  const imgResVal = chooseVal(currentImgModel?.resolutions || [], imgBag.resolution, 5);
-  const imgAspectVal = chooseVal(currentImgModel?.aspects || [], imgBag.aspect, '16:9');
-  const imgQualityVal = chooseVal(currentImgModel?.qualities || [], imgBag.quality, 'high');
-  const imgCountVal = chooseVal(imageCounts, imgBag.count, 1);
+  const specs = useSpecs(lang, t, say);
+  const { enabled: specsEnabled, buildSpecLine } = specs;
 
-  // Derived Video Model Options
-  const currentVidMode = useMemo(
-    () => videoModes.find(m => m.mode === vidModeKey) || videoModes[0],
-    [videoModes, vidModeKey],
-  );
-  const modeModels = currentVidMode?.models || [];
-  const currentVidModel = useMemo(
-    () => modeModels.find(m => m.id === vidModelId) || modeModels.find(m => m.recommend) || modeModels[0],
-    [modeModels, vidModelId],
-  );
-  const vidDraftVal = currentVidModel?.draft ? chooseVal(['0', '1'], vidBag.draft, '0') : '';
-  const vidResRows = useMemo(() => {
-    const base = currentVidModel?.resolutions || [];
-    if (vidDraftVal === '1' && !base.some(r => String(r.value) === '1')) {
-      return [{ value: 1, label: '480p' }, ...base];
-    }
-    return base;
-  }, [currentVidModel, vidDraftVal]);
-  const vidResVal = vidDraftVal === '1' ? '1' : chooseVal(vidResRows, vidBag.resolution, 4);
-  const vidDurVal = chooseVal(currentVidModel?.durations || [], vidBag.duration, 8);
-  const vidAspectVal = chooseVal(videoAspects, vidBag.aspect, '16:9');
-  const vidSoundVal = currentVidModel?.sound ? chooseVal(['1', '0'], vidBag.sound, '1') : '';
-  const vidCountVal = chooseVal(videoCounts, vidBag.count, 1);
-  const vidEraseVal = currentVidModel?.erase ? chooseVal(['0', '1'], vidBag.erase, '0') : '';
+  const copyPrompt = useCallback(async text => {
+    const ok = await copyClipboard(text).catch(() => false);
+    say(ok ? (lang === 'en' ? 'Prompt copied' : '提示词已复制') : (lang === 'en' ? 'Copy failed' : '复制失败，请手动选择文字'));
+    return ok;
+  }, [lang, say]);
+  const current = useCallback(() => {
+    if (sessionId || !getSession || sid === (getSession() || '')) return true;
+    say(lang === 'en' ? 'Chat changed. Try again.' : '会话已切换，请重试');
+    return false;
+  }, [getSession, lang, say, sessionId, sid]);
+  const connected = studio.connection?.status ? studio.connection.status === 'connected' : null;
+  const tray = useReferenceTray({ host, sid, connected, lang, say, onPlaced, copyPrompt, current });
+  const { items: trayItems } = tray.state;
+  const toggleTrayItem = tray.toggle;
+  const promptAction = sid ? t('pushToDialog') : (lang === 'en' ? 'Copy prompt' : '复制提示词');
 
-  const imgResLabel = (currentImgModel?.resolutions || []).find(r => String(r.value) === imgResVal)?.label || '';
-  const imgQualityLabel = useMemo(() => {
-    const q = (currentImgModel?.qualities || []).find(r => String(typeof r === 'object' ? r.value : r) === imgQualityVal);
-    if (!q) return '';
-    const v = typeof q === 'object' ? q.value : q;
-    return lang === 'en' ? (QUALITY_EN[v] || q.label || v) : (q.label || v);
-  }, [currentImgModel, imgQualityVal, lang]);
+  useLayoutEffect(() => {
+    setBrief(newBrief);
+    setShotQuery('');
+    setFolder('all');
+    setPlazaItemId('');
+    setDetailShotId('');
+    setPlazaDetailItem(null);
+    setToast('');
+  }, [sid]);
+  useLayoutEffect(() => {
+    setPlacing('');
+    setAttachingAssetId('');
+    return () => { transfer.current?.abort(); transfer.current = null; };
+  }, [sid, connected]);
 
-  const vidModeLabel = lang === 'en' ? (MODE_EN[currentVidMode?.mode] || currentVidMode?.label || '') : (currentVidMode?.label || '');
-  const vidResLabel = vidResRows.find(r => String(r.value) === vidResVal)?.label || '';
-  const vidDurLabel = vidDurVal ? t('secUnit')(vidDurVal) : '';
-
-  const buildSpecLine = useCallback((modality, force = false) => {
-    if (!force && !specsEnabled) return '';
-    if (modality === 'image' && currentImgModel) {
-      const mName = modelDisplayName(currentImgModel.name, lang);
-      if (lang === 'en') {
-        const parts = [
-          `Model ${mName}`,
-          imgResLabel ? `Res ${imgResLabel}` : '',
-          imgAspectVal ? `Ratio ${imgAspectVal}` : '',
-          imgQualityLabel ? `Quality ${imgQualityLabel}` : '',
-          `${imgCountVal} img`,
-        ].filter(Boolean);
-        return `${imgLocked ? '[Locked Image Spec] ' : '[Image Spec] '}${parts.join(' · ')}`;
-      }
-      const parts = [
-        `模型 ${mName}`,
-        imgResLabel ? `分辨率 ${imgResLabel}` : '',
-        imgAspectVal ? `比例 ${imgAspectVal}` : '',
-        imgQualityLabel ? `质量 ${imgQualityLabel}` : '',
-        `${imgCountVal} 张`,
-      ].filter(Boolean);
-      return `${imgLocked ? '【已锁定图片参数】' : '【当前图片参数】'}${parts.join(' · ')}`;
-    }
-    if (modality === 'video' && currentVidModel) {
-      const mName = modelDisplayName(currentVidModel.name, lang);
-      if (lang === 'en') {
-        const parts = [
-          vidModeLabel ? `Mode ${vidModeLabel}` : '',
-          `Model ${mName}`,
-          vidResLabel ? `Res ${vidResLabel}` : '',
-          vidDurLabel ? `Length ${vidDurLabel}` : '',
-          vidAspectVal ? `Ratio ${vidAspectVal}` : '',
-          vidSoundVal ? `Audio ${vidSoundVal === '1' ? t('soundOn') : t('soundOff')}` : '',
-          `${vidCountVal} clip${vidCountVal === '1' ? '' : 's'}`,
-          vidDraftVal ? (vidDraftVal === '1' ? t('draftSample') : t('draftFinal')) : '',
-          vidEraseVal ? `Subtitles ${vidEraseVal === '1' ? t('eraseRemove') : t('eraseKeep')}` : '',
-        ].filter(Boolean);
-        return `${vidLocked ? '[Locked Video Spec] ' : '[Video Spec] '}${parts.join(' · ')}`;
-      }
-      const parts = [
-        vidModeLabel ? `模式 ${vidModeLabel}` : '',
-        `模型 ${mName}`,
-        vidResLabel ? `分辨率 ${vidResLabel}` : '',
-        vidDurLabel ? `时长 ${vidDurLabel}` : '',
-        vidAspectVal ? `比例 ${vidAspectVal}` : '',
-        vidSoundVal ? `音效 ${vidSoundVal === '1' ? t('soundOn') : t('soundOff')}` : '',
-        `${vidCountVal} 条`,
-        vidDraftVal ? (vidDraftVal === '1' ? t('draftSample') : t('draftFinal')) : '',
-        vidEraseVal ? `字幕 ${vidEraseVal === '1' ? t('eraseRemove') : t('eraseKeep')}` : '',
-      ].filter(Boolean);
-      return `${vidLocked ? '【已锁定视频参数】' : '【当前视频参数】'}${parts.join(' · ')}`;
-    }
-    return '';
-  }, [
-    currentImgModel, currentVidModel, imgAspectVal, imgCountVal, imgLocked, imgQualityLabel, imgResLabel,
-    lang, specsEnabled, t, vidAspectVal, vidCountVal, vidDraftVal, vidDurLabel, vidEraseVal, vidLocked, vidModeLabel, vidResLabel, vidSoundVal,
-  ]);
-
-  // Direct native push into DeepSeek Harness conversation input!
   const pushPromptToDeepSeek = useCallback((rawText, title, mode = 'place', modality = '') => {
-    const clean = cleanTemplatePrompt(rawText, modality);
-    if (!clean) return;
+    if (!current()) return false;
+    const clean = mode === 'compose' ? rawText.trim() : cleanTemplatePrompt(rawText, modality);
+    if (!clean) return false;
     const specLine = buildSpecLine(modality);
     const body = specLine ? `${clean}\n\n${specLine}` : clean;
     const payload = mode === 'revise'
@@ -1150,37 +1039,23 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
         : `基于「${title}」继续修改：\n\n${body}\n\n修改要求：`)
       : body;
     if (!sid) {
-      navigator.clipboard?.writeText?.(payload).catch(() => {});
-      say(t('toastNoSession'));
-      return;
+      copyPrompt(payload);
+      return false;
     }
     try {
       appendDraft(host, sid, payload);
-      say((mode === 'revise' ? t('toastRevised') : t('toastPushed')) + title);
-      onPlaced?.();
     } catch (err) {
       say(err?.message || '写入失败');
+      return false;
     }
-  }, [buildSpecLine, host, lang, onPlaced, say, sid, t]);
-
-  const copyClipboard = useCallback((text, onDone) => {
-    if (!text) return;
-    navigator.clipboard?.writeText?.(text).then(onDone).catch(() => {
-      const area = document.createElement('textarea');
-      area.value = text;
-      area.setAttribute('readonly', '');
-      area.style.position = 'fixed';
-      area.style.left = '-9999px';
-      document.body.appendChild(area);
-      area.select();
-      try { if (document.execCommand('copy')) onDone?.(); } catch { /* ignore */ }
-      area.remove();
-    });
-  }, []);
+    say((mode === 'revise' ? t('toastRevised') : t('toastPushed')) + title);
+    onPlaced?.();
+    return true;
+  }, [buildSpecLine, copyPrompt, current, host, lang, onPlaced, say, sid, t]);
 
   // Studio shots (only items with real src)
   const allShots = useMemo(
-    () => [...studio.items].filter(it => it && it.src && (it.mediaType === 'image' || it.mediaType === 'video')).sort(byTimeDesc),
+    () => studio.items.filter(it => it && it.src && (it.mediaType === 'image' || it.mediaType === 'video')).sort(byTimeDesc),
     [studio.items],
   );
   const shownShots = useMemo(() => {
@@ -1193,8 +1068,10 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
       || String(it.id || '').toLowerCase().includes(kw));
   }, [allShots, folder, shotQuery]);
   const tasks = useMemo(() => studio.tasks.filter(needsAttention).sort(byTimeDesc), [studio.tasks]);
-  const waiting = tasks.some(task => task.status === 'unknown') || hasInFlight(tasks);
-  const detailShot = studio.items.find(it => it.id === detailShotId);
+  const activeCount = tasks.filter(isInFlight).length;
+  const waiting = activeCount > 0 || tasks.some(task => task.status === 'unknown');
+  const filtered = folder !== 'all' || Boolean(shotQuery.trim());
+  const detailShot = detailShotId && studio.items.find(it => it.id === detailShotId);
 
   // Also exclude cached responses from hosts that have not reloaded yet.
   const plazaCollections = useMemo(() => (plaza.collections || [])
@@ -1215,7 +1092,7 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
       for (const item of (col.items || [])) {
         const hay = `${item.title || ''} ${item.description || ''} ${item.prompt || ''} ${item.category || ''} ${colName || ''}`.toLowerCase();
         if (hay.includes(kw)) {
-          hits.push({ ...item, collectionId: col.id, collectionTitle: colName || col.title });
+          hits.push({ ...item, collectionId: col.id, sourceTitle: col.title, collectionTitle: colName || col.title });
         }
       }
     }
@@ -1223,9 +1100,7 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
   }, [lang, plazaCollections, plazaQuery]);
 
   const activeCol = plazaCollections.find(c => c.id === plazaColId) || plazaCollections[0];
-  const selectedShot = allShots.find(it => it.id === selectedShotId);
 
-  const fmt = new Intl.NumberFormat(lang === 'en' ? 'en-US' : 'zh-CN');
   const webPath = (() => {
     try { return new URL(webUrl).pathname.replace(/\/$/, '') || '/'; } catch { return '/'; }
   })();
@@ -1243,10 +1118,10 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
     writeStorage(CUSTOM_STORAGE_KEY, JSON.stringify(nextList));
   };
 
-  const persistWorkflows = (nextList) => {
+  const persistWorkflows = useCallback((nextList) => {
     setWorkflows(nextList);
     writeStorage(WORKFLOW_STORAGE_KEY, JSON.stringify(nextList));
-  };
+  }, []);
 
   const jumpFromWorkflow = (link) => {
     const raw = String(link || '');
@@ -1259,7 +1134,6 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
         persistCustom(list);
       }
       setView('custom');
-      writeStorage('wr-active-view', 'custom');
       setCustomPanelMode('none');
       setCustomActiveId(toolId);
       return;
@@ -1269,7 +1143,6 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
       if (['plaza', 'library', 'canvases', 'assets', 'custom', 'web'].includes(targetView)) {
         if (targetView === 'canvases') setCanvasFrame(null);
         setView(targetView);
-        writeStorage('wr-active-view', targetView);
       }
       return;
     }
@@ -1281,7 +1154,6 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
         setWebNavToken(n => n + 1);
         writeStorage('wr-web-url', nextUrl);
         setView('web');
-        writeStorage('wr-active-view', 'web');
       }
     }
   };
@@ -1329,7 +1201,7 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
   const accountText = canvasAccount
     ? (canvasAccount.corpName ? `${canvasAccount.nickname || canvasAccount.uid}（${canvasAccount.corpName}）` : (canvasAccount.nickname || canvasAccount.uid))
     : '';
-  const shownCanvases = canvasProjects.filter((p) => {
+  const shownCanvases = useMemo(() => canvasProjects.filter((p) => {
     if (canvasOwnerFilter === 'mine' && !p.mine) return false;
     if (canvasOwnerFilter === 'shared' && p.mine) return false;
     if (canvasGroupFilter && p.groupId !== canvasGroupFilter) return false;
@@ -1339,9 +1211,9 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
       if (!hay.includes(kw)) return false;
     }
     return true;
-  });
-  const canvasById = new Map(canvasProjects.map(project => [project.id, project]));
-  const assetPages = Math.max(1, Math.ceil(assetTotal / 24));
+  }), [canvasProjects, canvasOwnerFilter, canvasGroupFilter, canvasQuery]);
+  const canvasById = useMemo(() => new Map(canvasProjects.map(p => [p.id, p])), [canvasProjects]);
+  const assetPages = Math.min(500, Math.max(1, Math.ceil(assetTotal / 24)));
   const commitAssetPage = () => {
     const next = Math.min(assetPages, Math.max(1, Number.parseInt(assetPageDraft, 10) || 1));
     setAssetPage(next);
@@ -1353,13 +1225,13 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
     setAssetQuery(next);
     setAssetPage(1);
   };
-  const assetKind = (type) => {
+  const assetKind = useCallback((type) => {
     if (type === 'image') return t('assetImage');
     if (type === 'video') return t('assetVideo');
     if (type === 'audio') return t('assetKindAudio');
     if (type === '3d') return t('assetKindModel');
     return '';
-  };
+  }, [t]);
   const formatBytes = (value) => {
     const bytes = Number(value);
     if (!Number.isFinite(bytes) || bytes <= 0) return '';
@@ -1395,50 +1267,21 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
       })
       .catch(err => say(err?.message || t('toastCanvasError')));
   };
-  const imgSummary = [modelDisplayName(currentImgModel?.name, lang), imgResLabel, imgAspectVal].filter(Boolean).join(' · ');
-  const vidSummary = [modelDisplayName(currentVidModel?.name, lang), vidResLabel, vidDurLabel, vidAspectVal].filter(Boolean).join(' · ');
 
-  const colTitle = col => (lang === 'en' && COLLECTION_EN[col.id] ? COLLECTION_EN[col.id].title : col.title);
+  const colTitle = useCallback(col => (lang === 'en' && COLLECTION_EN[col.id] ? COLLECTION_EN[col.id].title : col.title), [lang]);
   const colDesc = col => (lang === 'en' && COLLECTION_EN[col.id] ? COLLECTION_EN[col.id].desc : (col.desc || ''));
 
-  const dockTarget = selectedShot
-    ? {
-      kind: 'shot',
-      shot: selectedShot,
-      title: selectedShot.prompt || (selectedShot.mediaType === 'video' ? t('folderVideo') : t('folderImage')),
-      sub: selectedShot.url || '',
-    }
-    : null;
-
-  const refresh = () => {
-    setRefreshing(true);
-    setRefreshError('');
-    refreshStudio(sid)
-      .then(next => apply(next))
-      .catch(err => setRefreshError(err?.message || '刷新失败'))
-      .finally(() => setRefreshing(false));
-  };
-
-  // 「刷新全部」：先清宿主缓存，再重读任务进度、画布额度与模板合集。
-  const refreshAll = async () => {
-    if (refreshingAll) return;
-    setRefreshingAll(true);
-    setRefreshError('');
-    let failed = '';
-    try { await refreshHostCaches(); }
-    catch (err) {
-      // 旧宿主没有这个路由时只影响模板缓存，任务与画布仍然刷新。
-      if (err?.status !== 404 && err?.status !== 405) failed = err?.message || '刷新失败';
-    }
-    try { apply(await refreshStudio(sid)); }
-    catch (err) { failed = failed || err?.message || '刷新失败'; }
+  const refresh = () => read('tasks');
+  const refreshAll = useCallback(async () => {
+    const result = await read('all');
+    if (!result) return;
     plaza.refresh();
-    refreshCanvases(false);
-    setAssetReload(count => count + 1);
-    setRefreshingAll(false);
-    if (failed) setRefreshError(failed);
-    else say(t('toastAllRefreshed'));
-  };
+    if ((result.studio || studio).connection?.status === 'connected') {
+      refreshCanvases(false);
+      setAssetReload(count => count + 1);
+    }
+    if (!result.error) say(t('toastAllRefreshed'));
+  }, [read, plaza, studio, refreshCanvases, say, t]);
 
   const colItems = activeCol?.items || [];
   const totalPages = Math.max(1, Math.ceil(colItems.length / PLAZA_PAGE));
@@ -1448,63 +1291,6 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
   const pStart = Math.max(0, Math.min(safePage - 2, totalPages - 5));
   const pEnd = Math.min(totalPages, pStart + 5);
   for (let i = pStart; i < pEnd; i++) pageNums.push(i);
-
-  const toggleSpecsEnabled = useCallback((next) => {
-    const val = Boolean(next);
-    setSpecsEnabled(val);
-    writeStorage('wr-specs-enabled', val ? '1' : '0');
-  }, []);
-
-  const patchImgBag = useCallback((patch) => {
-    setImgBag((prev) => {
-      const next = { ...prev, ...patch };
-      writeStorage('wr-image-node', JSON.stringify(next));
-      return next;
-    });
-  }, []);
-
-  const patchVidBag = useCallback((patch) => {
-    setVidBag((prev) => {
-      const next = { ...prev, ...patch };
-      writeStorage('wr-video-node', JSON.stringify(next));
-      return next;
-    });
-  }, []);
-
-  const toggleImgLock = useCallback(() => {
-    setImgLocked((prev) => {
-      const next = !prev;
-      writeStorage('wr-lock-image', next ? '1' : '0');
-      if (next) toggleSpecsEnabled(true);
-      say(next ? t('toastImgLocked') : t('toastUnlocked'));
-      return next;
-    });
-  }, [say, t, toggleSpecsEnabled]);
-
-  const toggleVidLock = useCallback(() => {
-    setVidLocked((prev) => {
-      const next = !prev;
-      writeStorage('wr-lock-video', next ? '1' : '0');
-      if (next) toggleSpecsEnabled(true);
-      say(next ? t('toastVidLocked') : t('toastUnlocked'));
-      return next;
-    });
-  }, [say, t, toggleSpecsEnabled]);
-
-  const changeImgModel = useCallback((id) => {
-    setImgModelId(id);
-    writeStorage('wr-model-image', id);
-  }, []);
-
-  const changeVidMode = useCallback((mode) => {
-    setVidModeKey(mode);
-    patchVidBag({ mode });
-  }, [patchVidBag]);
-
-  const changeVidModel = useCallback((id) => {
-    setVidModelId(id);
-    writeStorage('wr-model-video', id);
-  }, []);
 
   const persistRecipes = useCallback((nextList) => {
     setRecipes(nextList);
@@ -1540,83 +1326,52 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
     persistWorkflows(nextList);
     setExternalWfId(target.id);
     setView('workflow');
-    writeStorage('wr-active-view', 'workflow');
     setRecipesOpen(false);
     say(lang === 'en' ? `Added to "${target.name}"` : `已插入工作流「${target.name}」`);
-  }, [lang, persistWorkflows, say, workflows]);
+  }, [lang, persistWorkflows, say, setView, workflows]);
 
-  const toggleTrayItem = useCallback((entry) => {
-    if (!entry?.id) return;
-    setTrayItems((prev) => {
-      if (prev.some(row => row.id === entry.id)) {
-        say(lang === 'en' ? 'Removed from Staging Tray' : '已移出创作篮');
-        return prev.filter(row => row.id !== entry.id);
-      }
-      if (prev.length >= MAX_TRAY_ITEMS) {
-        say(lang === 'en' ? `Max ${MAX_TRAY_ITEMS} references` : `创作篮最多支持 ${MAX_TRAY_ITEMS} 项`);
-        return prev;
-      }
-      say(lang === 'en' ? 'Added to Staging Tray' : '已加入创作篮');
-      return [...prev, entry];
-    });
-  }, [lang, say]);
-
-  const pushTrayToChat = useCallback(async () => {
-    if (trayPushing || trayItems.length === 0) return;
-    const promptText = buildTrayPrompt({ items: trayItems, mode: trayMode, note: trayNote, lang });
-    if (!sid) {
-      copyClipboard(promptText, () => {});
-      say(t('toastNoSession'));
-      return;
-    }
-    setTrayPushing(true);
+  // 同一个面板同一时刻只向宿主交付一组附件。
+  const placeMedia = async (item, text, withFile = true) => {
+    if (!sid || !current()) throw new Error(t('toastNoSession'));
+    if (!withFile && !text) throw new Error(t('assetNoPrompt'));
+    if (transfer.current || tray.state.busy) throw new Error(lang === 'en' ? 'Attaching…' : '正在添加附件，请稍候');
+    const request = new AbortController();
+    transfer.current = request;
     try {
-      for (const item of trayItems) {
-        if (item.attachSrc) {
-          await attachToSession(host, sid, {
-            src: item.attachSrc,
-            url: item.url || '',
-            prompt: item.title || item.id,
-            mediaType: 'image',
-          });
-        }
-      }
-      appendDraft(host, sid, promptText);
-      say(lang === 'en' ? `Pushed ${trayItems.length} references to chat` : `已打包 ${trayItems.length} 个参考送入对话`);
-      setTrayItems([]);
-      setTrayNote('');
+      if (withFile) await attachBatchToSession(host, sid, [item], { signal: request.signal, isCurrent: current });
+      if (request.signal.aborted) return false;
+      if (!current()) throw new Error(t('toastNoSession'));
+      if (text) appendDraft(host, sid, text);
       onPlaced?.();
-    } catch (err) {
-      say(err?.message || (lang === 'en' ? 'Push failed' : '送入对话失败'));
+      return true;
     } finally {
-      setTrayPushing(false);
+      if (transfer.current === request) transfer.current = null;
     }
-  }, [copyClipboard, host, lang, onPlaced, say, sid, t, trayItems, trayMode, trayNote, trayPushing]);
+  };
 
-  const attachMediaAsset = useCallback(async (item) => {
-    if (!item?.id || attachingAssetId) return;
-    if (!sid) {
-      say(t('toastNoSession'));
-      return;
-    }
-    setAttachingAssetId(item.id);
+  const addMedia = async (item, asset = false) => {
+    if (!sid) { say(t('toastNoSession')); return; }
+    if (transfer.current || !current()) return;
+    const setBusy = asset ? setAttachingAssetId : setPlacing;
+    const image = asset || item.mediaType === 'image';
+    const text = image ? '' : item.url || item.prompt;
+    if (!image && !text) { say(t('assetNoPrompt')); return; }
+    setBusy(item.id);
     try {
-      await attachToSession(host, sid, {
-        src: `/workrally/assets/file?id=${encodeURIComponent(item.id)}`,
-        url: item.src || '',
-        prompt: item.title || item.id,
-        mediaType: 'image',
-      });
-      say(t('toastPushed') + (item.title || item.id));
-      onPlaced?.();
+      const placed = await placeMedia(asset ? {
+        src: '/workrally/assets/file?id=' + encodeURIComponent(item.id),
+        prompt: item.title || item.id, mediaType: 'image',
+      } : item, text, image);
+      if (placed) say(t('toastPushed') + (item.title || item.prompt || item.id));
     } catch (err) {
-      say(err?.message || (lang === 'en' ? 'Failed to attach image' : '图片挂载失败'));
-    } finally {
-      setAttachingAssetId('');
+      if (err?.name !== 'AbortError') say(err?.message || (lang === 'en' ? 'Could not add media' : '添加素材失败'));
     }
-  }, [attachingAssetId, host, lang, onPlaced, say, sid, t]);
+    setBusy('');
+  };
+  const attachMediaAsset = item => addMedia(item, true);
 
   const availableWorkflowAssets = useMemo(() => {
+    if (view !== 'workflow') return [];
     const out = [];
     for (const shot of allShots) {
       out.push({
@@ -1639,9 +1394,10 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
       });
     }
     return out;
-  }, [allShots, assetItems]);
+  }, [view, allShots, assetItems]);
 
   const paletteCommands = useMemo(() => {
+    if (!cmdOpen) return [];
     const isEn = lang === 'en';
     const cmds = [];
     const grpAction = isEn ? 'Quick Actions' : '快捷操作';
@@ -1649,7 +1405,7 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
     const grpRecipe = isEn ? 'Recipes' : '配方收藏夹';
     const grpCanvas = isEn ? 'Canvases' : '画布工程';
     const grpWorkflow = isEn ? 'Workflows' : '工作流';
-    const grpPlaza = isEn ? 'Templates' : '模版库';
+    const grpPlaza = isEn ? 'Templates' : '模板库';
     const grpMedia = isEn ? 'Media Assets' : '我的媒资';
 
     cmds.push(
@@ -1703,7 +1459,6 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
         onRun: () => {
           if (id === 'canvases') setCanvasFrame(null);
           setView(id);
-          writeStorage('wr-active-view', id);
         },
       });
     }
@@ -1715,7 +1470,7 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
         title: r.title,
         sub: r.prompt.slice(0, 80),
         keywords: (r.tags || []).join(' '),
-        badge: isEn ? 'Push' : '推入',
+        badge: promptAction,
         onRun: () => pushPromptToDeepSeek(r.prompt, r.title, 'place', r.modality || ''),
       });
     }
@@ -1741,7 +1496,6 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
         onRun: () => {
           setExternalWfId(wf.id);
           setView('workflow');
-          writeStorage('wr-active-view', 'workflow');
         },
       });
     }
@@ -1757,8 +1511,7 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
           onRun: () => {
             setPlazaColId(col.id);
             setView('plaza');
-            writeStorage('wr-active-view', 'plaza');
-            setPlazaDetailItem({ ...item, collectionTitle: colTitle(col) });
+            setPlazaDetailItem({ ...item, collectionId: col.id, collectionTitle: colTitle(col) });
           },
         });
       }
@@ -1773,7 +1526,6 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
         keywords: `${item.prompt || ''} ${item.type}`,
         onRun: () => {
           setView('assets');
-          writeStorage('wr-active-view', 'assets');
           setAssetOpen(item);
         },
       });
@@ -1781,9 +1533,87 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
 
     return cmds;
   }, [
-    assetItems, assetKind, canvasProjects, colTitle, lang, makeCanvas, openCanvas,
-    plazaCollections, pushPromptToDeepSeek, recipes, refreshAll, specsEnabled, t, theme, view, workflows,
+    cmdOpen, assetItems, assetKind, canvasProjects, colTitle, lang, makeCanvas, openCanvas,
+    plazaCollections, promptAction, pushPromptToDeepSeek, recipes, refreshAll, setView, specsEnabled, t, theme, view, workflows,
   ]);
+
+  const templateKey = item => item.collectionId + ':' + item.id;
+  const renderTemplate = (item) => {
+    const sub = (item.description || item.prompt || '').replace(/\s+/g, ' ').trim();
+    return (
+      <article key={`${item.collectionId}-${item.id}`} className="wrc-item" data-on={templateKey(item) === plazaItemId ? '1' : '0'}>
+        <button
+          type="button"
+          className="wrc-item-pick"
+          onClick={() => {
+            setPlazaItemId(templateKey(item));
+            setPlazaDetailItem(item);
+          }}
+        >
+          <span className="wrc-item-media">
+            {item.cover && !item.video && <span className="wrc-item-glyph"><ImageIcon /></span>}
+            {item.video ? (
+              <>
+                <video
+                  src={`${item.video}#t=0.4`}
+                  poster={item.cover || ''}
+                  muted
+                  loop
+                  playsInline
+                  preload={item.cover ? 'none' : 'metadata'}
+                  onMouseEnter={e => e.currentTarget.play?.()?.catch?.(() => {})}
+                  onMouseLeave={e => e.currentTarget.pause?.()}
+                />
+                <span className="wrc-media-badge"><PlayIcon /></span>
+              </>
+            ) : item.cover
+              ? <img src={item.cover} alt="" loading="lazy" onError={e => { e.currentTarget.hidden = true; }} />
+              : <span className="wrc-item-glyph">{item.category || item.collectionTitle}</span>}
+          </span>
+          <strong>{item.title}</strong>
+          <small>{sub}</small>
+        </button>
+        <div className="wrc-item-foot">
+          <button
+            type="button"
+            className="wrc-use"
+            onClick={() => {
+              setPlazaItemId(templateKey(item));
+              pushPromptToDeepSeek(
+                item.prompt || item.description || item.title,
+                item.title,
+                'place',
+                itemModality({ ...item, collectionTitle: item.sourceTitle }),
+              );
+            }}
+          >
+            {promptAction}
+          </button>
+          {item.cover && (
+            <button
+              type="button"
+              className="wrc-icon-btn wrc-item-tray-btn"
+              data-on={trayItems.some(row => row.id === `plaza:${templateKey(item)}`) ? '1' : '0'}
+              aria-pressed={trayItems.some(row => row.id === `plaza:${templateKey(item)}`)}
+              disabled={tray.state.busy || tray.state.attached}
+              title={lang === 'en' ? 'Toggle cover in tray' : '加入或移出创作篮'}
+              aria-label={lang === 'en' ? 'Cover in tray' : '封面加入创作篮'}
+              onClick={() => toggleTrayItem({
+                id: `plaza:${templateKey(item)}`,
+                title: item.title,
+                thumb: item.cover,
+                url: item.cover,
+                attachSrc: '',
+                mediaType: 'image',
+              })}
+            >
+              <LayersIcon />
+            </button>
+          )}
+        </div>
+      </article>
+    );
+  };
 
   if (detailShot) {
     return (
@@ -1795,15 +1625,8 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
             canPlace={Boolean(sid)}
             onBack={() => setDetailShotId('')}
             onOpen={setDetailShotId}
-            onAttach={async (item) => {
-              await attachToSession(host, sid, item);
-              onPlaced?.();
-            }}
-            onDraft={async (item, text, withFile) => {
-              if (withFile) await attachToSession(host, sid, item);
-              appendDraft(host, sid, text);
-              onPlaced?.();
-            }}
+            onAttach={item => placeMedia(item)}
+            onDraft={placeMedia}
             onSaveRecipe={(item) => saveRecipeDraft({
               title: (item.prompt || '').slice(0, 28) || '片库配方',
               prompt: item.prompt,
@@ -1829,7 +1652,7 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
   }
 
   return (
-    <div className="wrc" data-theme={theme}>
+    <div className="wrc" data-theme={theme} ref={panelRoot}>
       <div className="wrc-shell">
       <aside className="wrc-shell-nav">
         <div className="wrc-brand-row">
@@ -1841,7 +1664,7 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
               type="button"
               className="wrc-refresh-btn wrc-refresh-all"
               data-busy={refreshingAll ? '1' : '0'}
-              disabled={refreshingAll}
+              disabled={refreshing}
               title={t('refreshAllHint')}
               aria-label={t('refreshAll')}
               onClick={refreshAll}
@@ -1884,14 +1707,13 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
           </button>
         </div>
 
-        <nav className="wrc-nav" role="tablist">
+        <nav className="wrc-nav" role="tablist" aria-label="WorkRally" onKeyDown={moveTab}>
           <span className="wrc-nav-group-label">{t('navExplore')}</span>
           <button
             type="button"
             className="wrc-tab"
-            role="tab"
-            data-on={view === 'web' ? '1' : '0'}
-            onClick={() => { setView('web'); writeStorage('wr-active-view', 'web'); }}
+            {...tabProps('web')}
+            onClick={() => setView('web')}
           >
             <GlobeIcon />
             <span>{t('tabWeb')}</span>
@@ -1899,9 +1721,8 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
           <button
             type="button"
             className="wrc-tab"
-            role="tab"
-            data-on={view === 'plaza' ? '1' : '0'}
-            onClick={() => { setView('plaza'); writeStorage('wr-active-view', 'plaza'); }}
+            {...tabProps('plaza')}
+            onClick={() => setView('plaza')}
           >
             <SparklesIcon />
             <span>{t('tabPlaza')}</span>
@@ -1912,9 +1733,8 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
           <button
             type="button"
             className="wrc-tab"
-            role="tab"
-            data-on={view === 'library' ? '1' : '0'}
-            onClick={() => { setView('library'); writeStorage('wr-active-view', 'library'); }}
+            {...tabProps('library')}
+            onClick={() => setView('library')}
           >
             <FilmIcon />
             <span>{t('tabLibrary')}</span>
@@ -1924,9 +1744,8 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
           <button
             type="button"
             className="wrc-tab"
-            role="tab"
-            data-on={view === 'canvases' ? '1' : '0'}
-            onClick={() => { setCanvasFrame(null); setView('canvases'); writeStorage('wr-active-view', 'canvases'); }}
+            {...tabProps('canvases')}
+            onClick={() => { setCanvasFrame(null); setView('canvases'); }}
           >
             <CanvasIcon />
             <span>{t('tabCanvases')}</span>
@@ -1935,9 +1754,8 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
           <button
             type="button"
             className="wrc-tab"
-            role="tab"
-            data-on={view === 'assets' ? '1' : '0'}
-            onClick={() => { setView('assets'); writeStorage('wr-active-view', 'assets'); }}
+            {...tabProps('assets')}
+            onClick={() => setView('assets')}
           >
             <MediaIcon />
             <span>{t('tabAssets')}</span>
@@ -1948,9 +1766,8 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
           <button
             type="button"
             className="wrc-tab"
-            role="tab"
-            data-on={view === 'workflow' ? '1' : '0'}
-            onClick={() => { setView('workflow'); writeStorage('wr-active-view', 'workflow'); }}
+            {...tabProps('workflow')}
+            onClick={() => setView('workflow')}
           >
             <WorkflowIcon />
             <span>{t('tabWorkflow')}</span>
@@ -1959,9 +1776,8 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
           <button
             type="button"
             className="wrc-tab"
-            role="tab"
-            data-on={view === 'custom' ? '1' : '0'}
-            onClick={() => { setView('custom'); writeStorage('wr-active-view', 'custom'); }}
+            {...tabProps('custom')}
+            onClick={() => setView('custom')}
           >
             <GridIcon />
             <span>{t('tabCustom')}</span>
@@ -2061,11 +1877,11 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
       <div className="wrc-main">
       <div className="wrc-stage">
         <AccountCard connection={studio.connection} onConnection={applyConnection} />
-        {(error || refreshError) && (
+        {error && (
           <div className="wrc-banner-pad">
             <div className="wr-note" role="status">
               <span className="wr-note__dot"><StateDot state="error" /></span>
-              <span className="wr-note__text">{error || refreshError}</span>
+              <span className="wr-note__text">{error}</span>
             </div>
           </div>
         )}
@@ -2077,6 +1893,7 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
             lang={lang}
             onSay={say}
             onJump={jumpFromWorkflow}
+            canPlace={Boolean(sid)}
             onPush={(text, label) => pushPromptToDeepSeek(text, label, 'place', '')}
             availableAssets={availableWorkflowAssets}
             recipes={recipes}
@@ -2555,10 +2372,13 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
 
         {view === 'plaza' && (
           <>
-          <section className="wrc-panel" role="tabpanel" aria-label={t('tabPlaza')}>
+          <section className="wrc-panel wrc-plaza" role="tabpanel" aria-label={t('tabPlaza')}>
+            <QuickCreate lang={lang} draft={brief} onChange={setBrief} onPlace={pushPromptToDeepSeek}
+              onSpecs={() => setSpecsOpen(true)} specs={specs} hasSession={Boolean(sid)}
+              active={activeCount} count={allShots.length} onLibrary={() => setView('library')} />
             <header className="wrc-page-head">
               <div className="wrc-page-head-left">
-                <h2 className="wrc-page-title">{t('tabPlaza')}</h2>
+                <h2 className="wrc-page-title">{lang === 'en' ? 'Templates' : '模板库'}</h2>
                 <span className="wrc-canvas-meta">
                   {plazaQuery.trim()
                     ? t('plazaSearchHit')(plazaSearchItems.length, plazaQuery.trim())
@@ -2618,86 +2438,22 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
                   </div>
                 ) : (
                   <div className="wrc-items">
-                    {plazaSearchItems.map((item) => {
-                      const sub = (item.description || item.prompt || '').replace(/\s+/g, ' ').trim();
-                      return (
-                        <article key={`${item.collectionId}-${item.id}`} className="wrc-item" data-on={item.id === plazaItemId ? '1' : '0'}>
-                          <button
-                            type="button"
-                            className="wrc-item-pick"
-                            onClick={() => {
-                              setPlazaItemId(item.id);
-                              setSelectedShotId('');
-                              setPlazaDetailItem(item);
-                            }}
-                          >
-                            <span className="wrc-item-media">
-                              {item.video ? (
-                                <>
-                                  <video
-                                    src={`${item.video}#t=0.4`}
-                                    poster={item.cover || ''}
-                                    muted
-                                    loop
-                                    playsInline
-                                    preload="metadata"
-                                    onMouseEnter={e => e.currentTarget.play?.()?.catch?.(() => {})}
-                                    onMouseLeave={e => e.currentTarget.pause?.()}
-                                  />
-                                  <span className="wrc-media-badge"><PlayIcon /></span>
-                                </>
-                              ) : item.cover
-                                ? <img src={item.cover} alt="" loading="lazy" />
-                                : <span className="wrc-item-glyph">{item.category || item.collectionTitle}</span>}
-                            </span>
-                            <strong>{item.title}</strong>
-                            <small>{sub}</small>
-                          </button>
-                          <div className="wrc-item-foot">
-                            <button
-                              type="button"
-                              className="wrc-use"
-                              onClick={() => {
-                                setPlazaItemId(item.id);
-                                setSelectedShotId('');
-                                pushPromptToDeepSeek(
-                                  item.prompt || item.description || item.title,
-                                  item.title,
-                                  'place',
-                                  itemModality(item),
-                                );
-                              }}
-                            >
-                              {t('pushToDialog')}
-                            </button>
-                            {item.cover && (
-                              <button
-                                type="button"
-                                className="wrc-icon-btn wrc-item-tray-btn"
-                                data-on={trayItems.some(row => row.id === `plaza:${item.id}`) ? '1' : '0'}
-                                title={lang === 'en' ? 'Add cover to Staging Tray' : '加入多图创作篮'}
-                                aria-label={lang === 'en' ? 'Add cover to Staging Tray' : '加入多图创作篮'}
-                                onClick={() => toggleTrayItem({
-                                  id: `plaza:${item.id}`,
-                                  title: item.title,
-                                  thumb: item.cover,
-                                  url: item.cover,
-                                  attachSrc: '',
-                                  mediaType: 'image',
-                                })}
-                              >
-                                <LayersIcon />
-                              </button>
-                            )}
-                          </div>
-                        </article>
-                      );
-                    })}
+                    {plazaSearchItems.map(renderTemplate)}
                   </div>
                 )}
               </div>
             ) : (
               <>
+                {!plaza.error && !colItems.length && (
+                  <div className="wrc-empty-card">
+                    <h3>{lang === 'en' ? 'No templates here yet' : '这里暂时没有模板'}</h3>
+                    <p>{lang === 'en' ? 'Start with a brief above or open your library.' : '可以在上方写下创意，或前往片库查看已有成果。'}</p>
+                    <div className="wrc-empty-card__acts">
+                      <button type="button" className="wrc-refresh-btn" onClick={plaza.retry}>{t('plazaRetry')}</button>
+                      <button type="button" className="wrc-refresh-btn" onClick={() => setView('library')}>{t('tabLibrary')}</button>
+                    </div>
+                  </div>
+                )}
                 {plazaCollections.length > 0 && (
                   <div className="wrc-plaza-strip" data-open={plazaExpanded ? '1' : '0'}>
                     {plazaCollections.map((col) => {
@@ -2713,7 +2469,7 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
                           aria-pressed={on}
                           onClick={() => { setPlazaColId(col.id); setPlazaPage(0); }}
                         >
-                          {thumb ? <img src={thumb} alt="" loading="lazy" /> : null}
+                          {thumb ? <img src={thumb} alt="" loading="lazy" onError={e => { e.currentTarget.hidden = true; }} /> : null}
                           <span>{colTitle(col)}</span>
                           <b className="wrc-plaza-pill-cnt">{col.count}</b>
                         </button>
@@ -2736,92 +2492,18 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
                   </div>
                 )}
 
-                {activeCol && (
+                {activeCol && colItems.length > 0 && (
                   <div className="wrc-shelf">
                     <div className="wrc-shelf-head">
                       <strong>{colTitle(activeCol)}</strong>
-                      <span>{colDesc(activeCol) || t('shelfHint')(colItems.length)}</span>
+                      {colDesc(activeCol) && <span>{colDesc(activeCol)}</span>}
                       <span className="wrc-shelf-count">{colItems.length}</span>
                     </div>
 
                     <div className="wrc-items">
-                      {sliceItems.map((item) => {
-                        const sub = (item.description || item.prompt || '').replace(/\s+/g, ' ').trim();
-                        return (
-                          <article key={item.id} className="wrc-item" data-on={item.id === plazaItemId ? '1' : '0'}>
-                            <button
-                              type="button"
-                              className="wrc-item-pick"
-                              onClick={() => {
-                                setPlazaItemId(item.id);
-                                setSelectedShotId('');
-                                setPlazaDetailItem({ ...item, collectionTitle: colTitle(activeCol) });
-                              }}
-                            >
-                              <span className="wrc-item-media">
-                                {item.video
-                                  ? (
-                                    <>
-                                      <video
-                                        src={`${item.video}#t=0.4`}
-                                        poster={item.cover || ''}
-                                        muted
-                                        loop
-                                        playsInline
-                                        preload="metadata"
-                                        onMouseEnter={e => e.currentTarget.play?.()?.catch?.(() => {})}
-                                        onMouseLeave={e => e.currentTarget.pause?.()}
-                                      />
-                                      <span className="wrc-media-badge"><PlayIcon /></span>
-                                    </>
-                                  )
-                                  : item.cover
-                                    ? <img src={item.cover} alt="" loading="lazy" />
-                                    : <span className="wrc-item-glyph">{item.category || colTitle(activeCol)}</span>}
-                              </span>
-                              <strong>{item.title}</strong>
-                              <small>{sub}</small>
-                            </button>
-                            <div className="wrc-item-foot">
-                              <button
-                                type="button"
-                                className="wrc-use"
-                                onClick={() => {
-                                  setPlazaItemId(item.id);
-                                  setSelectedShotId('');
-                                  pushPromptToDeepSeek(
-                                    item.prompt || item.description || item.title,
-                                    item.title,
-                                    'place',
-                                    itemModality({ ...item, collectionTitle: activeCol.title }),
-                                  );
-                                }}
-                              >
-                                {t('pushToDialog')}
-                              </button>
-                              {item.cover && (
-                                <button
-                                  type="button"
-                                  className="wrc-icon-btn wrc-item-tray-btn"
-                                  data-on={trayItems.some(row => row.id === `plaza:${item.id}`) ? '1' : '0'}
-                                  title={lang === 'en' ? 'Add cover to Staging Tray' : '加入多图创作篮'}
-                                  aria-label={lang === 'en' ? 'Add cover to Staging Tray' : '加入多图创作篮'}
-                                  onClick={() => toggleTrayItem({
-                                    id: `plaza:${item.id}`,
-                                    title: item.title,
-                                    thumb: item.cover,
-                                    url: item.cover,
-                                    attachSrc: '',
-                                    mediaType: 'image',
-                                  })}
-                                >
-                                  <LayersIcon />
-                                </button>
-                              )}
-                            </div>
-                          </article>
-                        );
-                      })}
+                      {sliceItems.map(item => renderTemplate({
+                        ...item, collectionId: activeCol.id, collectionTitle: colTitle(activeCol), sourceTitle: activeCol.title,
+                      }))}
                     </div>
 
                     {totalPages > 1 && (
@@ -2886,55 +2568,40 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
                         <h3>{t('assetPrompt')}</h3>
                         <button
                           type="button"
-                          onClick={() => copyClipboard(
-                            cleanTemplatePrompt(plazaDetailItem.prompt || plazaDetailItem.description || plazaDetailItem.title, itemModality(plazaDetailItem)),
-                            () => setPlazaPromptCopied(true),
-                          )}
+                          disabled={!editedPrompt.trim()}
+                          onClick={async () => setPlazaPromptCopied(await copyPrompt(editedPrompt.trim()))}
                         >
                           <CopyIcon />
                           <span>{plazaPromptCopied ? t('assetCopied') : t('assetCopy')}</span>
                         </button>
                       </header>
-                      <p>{cleanTemplatePrompt(plazaDetailItem.prompt || plazaDetailItem.description || plazaDetailItem.title, itemModality(plazaDetailItem)) || t('assetNoPrompt')}</p>
+                      <textarea className="wrc-template-editor" rows={7} aria-label={t('assetPrompt')}
+                        value={editedPrompt} onChange={e => { setTemplateEdit(e.target.value); setPlazaPromptCopied(false); }} />
+                      {templateEdit !== null && templateEdit !== originalPrompt && (
+                        <button type="button" className="wrc-refresh-btn" onClick={() => { setTemplateEdit(null); setPlazaPromptCopied(false); }}>
+                          {lang === 'en' ? 'Restore original' : '恢复原文'}
+                        </button>
+                      )}
                     </section>
                     <div className="wrc-asset-detail-actions">
-                      <button
-                        type="button"
-                        className="wrc-act wrc-act--primary"
-                        onClick={() => {
-                          pushPromptToDeepSeek(
-                            plazaDetailItem.prompt || plazaDetailItem.description || plazaDetailItem.title,
-                            plazaDetailItem.title,
-                            'place',
-                            itemModality(plazaDetailItem),
-                          );
-                          setPlazaDetailItem(null);
-                        }}
-                      >
-                        {t('pushToDialog')}
-                      </button>
-                      <button
-                        type="button"
-                        className="wrc-act"
-                        onClick={() => {
-                          pushPromptToDeepSeek(
-                            plazaDetailItem.prompt || plazaDetailItem.description || plazaDetailItem.title,
-                            plazaDetailItem.title,
-                            'revise',
-                            itemModality(plazaDetailItem),
-                          );
-                          setPlazaDetailItem(null);
-                        }}
-                      >
-                        {t('revise')}
-                      </button>
+                      {['place', 'revise'].map(mode => (
+                        <button key={mode} type="button" disabled={!editedPrompt.trim()}
+                          className={mode === 'place' ? 'wrc-act wrc-act--primary' : 'wrc-act'}
+                          onClick={() => {
+                            if (pushPromptToDeepSeek(editedPrompt, plazaDetailItem.title, mode, itemModality(plazaDetailItem))) {
+                              setPlazaDetailItem(null);
+                            }
+                          }}>
+                          {mode === 'place' ? promptAction : sid ? t('revise') : (lang === 'en' ? 'Copy revision brief' : '复制修改要求')}
+                        </button>
+                      ))}
                       {plazaDetailItem.cover && (
                         <button
                           type="button"
                           className="wrc-download"
-                          data-on={trayItems.some(row => row.id === `plaza:${plazaDetailItem.id}`) ? '1' : '0'}
+                          data-on={trayItems.some(row => row.id === `plaza:${templateKey(plazaDetailItem)}`) ? '1' : '0'}
                           onClick={() => toggleTrayItem({
-                            id: `plaza:${plazaDetailItem.id}`,
+                            id: `plaza:${templateKey(plazaDetailItem)}`,
                             title: plazaDetailItem.title,
                             thumb: plazaDetailItem.cover,
                             url: plazaDetailItem.cover,
@@ -2944,17 +2611,14 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
                         >
                           <LayersIcon />
                           <span>
-                            {trayItems.some(row => row.id === `plaza:${plazaDetailItem.id}`)
+                            {trayItems.some(row => row.id === `plaza:${templateKey(plazaDetailItem)}`)
                               ? (lang === 'en' ? 'In Tray' : '已在创作篮')
                               : (lang === 'en' ? '+ Tray' : '+ 创作篮')}
                           </span>
                         </button>
                       )}
                       {(() => {
-                        const cleanBody = cleanTemplatePrompt(
-                          plazaDetailItem.prompt || plazaDetailItem.description || plazaDetailItem.title,
-                          itemModality(plazaDetailItem),
-                        );
+                        const cleanBody = editedPrompt.trim();
                         const saved = hasRecipeByPrompt(recipes, cleanBody);
                         return cleanBody ? (
                           <button
@@ -3038,20 +2702,17 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
 
             {tasks.length > 0 && (
               <div className="wrc-lib-tasks-box">
-                <div className="wrc-lib-section-head">
-                  <h4>{t('libTasksTitle')} · {tasks.length}</h4>
-                </div>
-                <TaskList tasks={tasks} />
+                <TaskList key={sid} tasks={tasks} lang={lang} />
               </div>
             )}
 
-            {tasks.length === 0 && shownShots.length === 0 ? (
+            {shownShots.length === 0 && (!tasks.length || filtered) ? (
               <div className="wrc-empty-card">
                 <span className="wrc-empty-card__icon"><FilmIcon /></span>
-                <h3>{allShots.length > 0 ? t('libEmptySearchTitle') : t('libEmptyTitle')}</h3>
-                <p>{allShots.length > 0 ? t('libEmptySearchDesc') : t('libEmptyDesc')}</p>
+                <h3>{filtered ? t('libEmptySearchTitle') : t('libEmptyTitle')}</h3>
+                <p>{filtered ? t('libEmptySearchDesc') : t('libEmptyDesc')}</p>
                 <div className="wrc-empty-card__acts">
-                  {allShots.length > 0 ? (
+                  {filtered ? (
                     <button type="button" className="wrc-refresh-btn" onClick={() => { setFolder('all'); setShotQuery(''); }}>
                       {t('clearFilter')}
                     </button>
@@ -3060,7 +2721,7 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
                       <button
                         type="button"
                         className="wrc-refresh-btn wrc-btn-primary"
-                        onClick={() => { setView('plaza'); writeStorage('wr-active-view', 'plaza'); }}
+                        onClick={() => setView('plaza')}
                       >
                         <SparklesIcon />
                         <span>{t('libGoPlaza')}</span>
@@ -3068,7 +2729,7 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
                       <button
                         type="button"
                         className="wrc-refresh-btn"
-                        onClick={() => { setCanvasFrame(null); setView('canvases'); writeStorage('wr-active-view', 'canvases'); }}
+                        onClick={() => { setCanvasFrame(null); setView('canvases'); }}
                       >
                         <CanvasIcon />
                         <span>{t('libGoCanvases')}</span>
@@ -3086,91 +2747,8 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
                     <h4>{t('libShotsTitle')} · {shownShots.length}</h4>
                   </div>
                 )}
-                <div className="wrc-shot-grid">
-                  {shownShots.map(shot => (
-                    <div
-                      key={shot.id}
-                      role="button"
-                      tabIndex={0}
-                      className="wrc-tile"
-                      data-on={shot.id === selectedShotId ? '1' : '0'}
-                      title={shot.prompt || ''}
-                      onClick={() => { setPlazaItemId(''); setSelectedShotId(''); setDetailShotId(shot.id); }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          setPlazaItemId('');
-                          setSelectedShotId('');
-                          setDetailShotId(shot.id);
-                        }
-                      }}
-                    >
-                      {shot.mediaType === 'video' ? (
-                        <>
-                          <video
-                            src={shot.src}
-                            muted
-                            loop
-                            playsInline
-                            preload="metadata"
-                            onMouseEnter={e => e.currentTarget.play?.()?.catch?.(() => {})}
-                            onMouseLeave={e => e.currentTarget.pause?.()}
-                          />
-                          <span className="wrc-media-badge"><PlayIcon /></span>
-                        </>
-                      ) : (
-                        <img src={shot.src} alt="" loading="lazy" />
-                      )}
-                      {shot.mediaType === 'image' && (() => {
-                        const inTray = trayItems.some(row => row.id === `shot:${shot.id}`);
-                        return (
-                          <button
-                            type="button"
-                            className="wrc-tile-tray"
-                            data-on={inTray ? '1' : '0'}
-                            title={lang === 'en' ? 'Toggle in Staging Tray' : '加入/移出多图创作篮'}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              toggleTrayItem({
-                                id: `shot:${shot.id}`,
-                                title: shot.prompt || shot.id,
-                                thumb: shot.src || '',
-                                url: shot.url || '',
-                                attachSrc: shot.src || '',
-                                mediaType: 'image',
-                              });
-                            }}
-                          >
-                            <LayersIcon />
-                            <span>{inTray ? (lang === 'en' ? 'In Tray' : '已选') : (lang === 'en' ? '+ Tray' : '+ 篮')}</span>
-                          </button>
-                        );
-                      })()}
-                      <button
-                        type="button"
-                        className="wrc-tile-quick"
-                        title={t('place')}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (!sid) { say(t('toastNoSession')); return; }
-                          if (shot.mediaType === 'image') {
-                            attachToSession(host, sid, shot)
-                              .then(() => { say(t('toastPushed') + (shot.prompt || shot.id)); onPlaced?.(); })
-                              .catch(err => say(err?.message || '写入失败'));
-                          } else {
-                            appendDraft(host, sid, shot.url || shot.prompt || '');
-                            say(t('toastPushed') + (shot.prompt || shot.id));
-                            onPlaced?.();
-                          }
-                        }}
-                      >
-                        <InsertIcon />
-                        <span>{t('place')}</span>
-                      </button>
-                      <span className="name">{shot.prompt || shot.id}</span>
-                    </div>
-                  ))}
-                </div>
+                <ShotGrid shots={shownShots} tray={tray} lang={lang} placing={placing}
+                  onOpen={id => { setPlazaItemId(''); setDetailShotId(id); }} onPlace={addMedia} />
               </div>
             )}
           </section>
@@ -3565,8 +3143,8 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
                           onClick={() => setAssetOpen(item)}
                           onDoubleClick={() => setAssetOpen(item)}
                         >
-                          {item.src ? (
-                            <img src={item.src} alt="" loading="lazy" />
+                          {item.poster || item.src ? (
+                            <img src={item.poster || item.src} alt="" loading="lazy" />
                           ) : (
                             <span className="wrc-asset-kind">
                               {item.type === 'audio' ? <AudioIcon /> : <ImageIcon />}
@@ -3641,7 +3219,7 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
                               onClick={() => pushPromptToDeepSeek(item.prompt, item.title || item.id, 'place', item.type === 'video' ? 'video' : 'image')}
                             >
                               <InsertIcon />
-                              <span>{t('place')}</span>
+                              <span>{promptAction}</span>
                             </button>
                           ) : null}
                         </div>
@@ -3801,11 +3379,12 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
                             type="button"
                             className={`wrc-act${assetOpen.type !== 'image' ? ' wrc-act--primary' : ''}`}
                             onClick={() => {
-                              pushPromptToDeepSeek(assetOpen.prompt, assetOpen.title || assetOpen.id, 'place', assetOpen.type === 'video' ? 'video' : 'image');
-                              setAssetOpen(null);
+                              if (pushPromptToDeepSeek(assetOpen.prompt, assetOpen.title || assetOpen.id, 'place', assetOpen.type === 'video' ? 'video' : 'image')) {
+                                setAssetOpen(null);
+                              }
                             }}
                           >
-                            {t('assetPushPrompt')}
+                            {promptAction}
                           </button>
                         )}
                         {assetOpen.type === 'image' && (() => {
@@ -3877,118 +3456,7 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
         )}
       </div>
 
-      {trayItems.length > 0 && (
-        <div className="wrc-tray" role="region" aria-label={lang === 'en' ? 'Multi-Image Staging Tray' : '多图创作篮'}>
-          <div className="wrc-tray-top">
-            <div className="wrc-tray-thumbs">
-              {trayItems.map((item, idx) => (
-                <div key={item.id} className="wrc-tray-thumb" title={item.title}>
-                  <span className="wrc-tray-idx">{idx + 1}</span>
-                  {item.thumb ? <img src={item.thumb} alt="" /> : <ImageIcon />}
-                  <button
-                    type="button"
-                    className="wrc-tray-remove"
-                    aria-label={lang === 'en' ? 'Remove reference' : '移除参考图'}
-                    onClick={() => setTrayItems(prev => prev.filter(row => row.id !== item.id))}
-                  >
-                    ×
-                  </button>
-                </div>
-              ))}
-              <span className="wrc-canvas-meta">{trayItems.length} / {MAX_TRAY_ITEMS}</span>
-            </div>
-            <div className="wrc-tray-ops">
-              <div className="wrc-seg" role="group" aria-label={lang === 'en' ? 'Composition Mode' : '组合模式'}>
-                {TRAY_MODES.map(m => (
-                  <button
-                    key={m.id}
-                    type="button"
-                    data-on={trayMode === m.id ? '1' : '0'}
-                    onClick={() => setTrayMode(m.id)}
-                  >
-                    {lang === 'en' ? m.labelEn : m.label}
-                  </button>
-                ))}
-              </div>
-              <input
-                className="wrc-tray-note"
-                value={trayNote}
-                placeholder={lang === 'en' ? 'Optional scene or motion note…' : '补充融合/动作要求（选填）…'}
-                onChange={e => setTrayNote(e.target.value)}
-              />
-              <button type="button" className="wrc-refresh-btn" onClick={() => setTrayItems([])}>
-                {t('clear')}
-              </button>
-              <button
-                type="button"
-                className="wrc-refresh-btn wrc-btn-primary"
-                disabled={trayPushing}
-                onClick={pushTrayToChat}
-              >
-                <InsertIcon />
-                <span>{trayPushing ? (lang === 'en' ? 'Pushing…' : '送入中…') : (lang === 'en' ? 'Push Bundle' : '打包推入对话')}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {dockTarget && (
-        <div className="wrc-dock">
-          <div className="who">
-            <strong>{dockTarget.title}</strong>
-            <em>{dockTarget.sub}</em>
-          </div>
-          <button
-            type="button"
-            className="wrc-act"
-            onClick={() => {
-              if (dockTarget.kind === 'shot') {
-                if (!sid) { say(t('toastNoSession')); return; }
-                appendDraft(host, sid, revisionDraft(dockTarget.shot));
-                say(t('toastRevised') + dockTarget.title);
-                onPlaced?.();
-              } else {
-                pushPromptToDeepSeek(
-                  dockTarget.item.prompt || dockTarget.item.description || dockTarget.item.title,
-                  dockTarget.item.title,
-                  'revise',
-                  itemModality(dockTarget.item),
-                );
-              }
-            }}
-          >
-            {t('revise')}
-          </button>
-          <button
-            type="button"
-            className="wrc-act wrc-act--primary"
-            onClick={() => {
-              if (dockTarget.kind === 'shot') {
-                if (!sid) { say(t('toastNoSession')); return; }
-                if (dockTarget.shot.mediaType === 'image') {
-                  attachToSession(host, sid, dockTarget.shot)
-                    .then(() => { say(t('toastPushed') + dockTarget.title); onPlaced?.(); })
-                    .catch(err => say(err?.message || '写入失败'));
-                } else {
-                  appendDraft(host, sid, dockTarget.shot.url || dockTarget.shot.prompt || '');
-                  say(t('toastPushed') + dockTarget.title);
-                  onPlaced?.();
-                }
-              } else {
-                pushPromptToDeepSeek(
-                  dockTarget.item.prompt || dockTarget.item.description || dockTarget.item.title,
-                  dockTarget.item.title,
-                  'place',
-                  itemModality(dockTarget.item),
-                );
-              }
-            }}
-          >
-            {t('place')}
-          </button>
-        </div>
-      )}
+      <ReferenceTray tray={tray} transferring={Boolean(placing || attachingAssetId)} />
       </div>
       </div>
 
@@ -4007,55 +3475,18 @@ export const Workbench = ({ sessionId, getSession, host, variant = 'pane', onPla
         workflows={workflows}
         onUpsert={saveRecipeDraft}
         onRemove={deleteRecipeItem}
+        canPlace={Boolean(sid)}
         onPush={(recipe) => pushPromptToDeepSeek(recipe.prompt, recipe.title, 'place', recipe.modality || '')}
         onCopy={(text) => copyClipboard(text, () => say(t('assetCopied')))}
         onInsertToWorkflow={insertRecipeToWorkflow}
       />
 
       <SpecsModal
+        specs={specs}
         open={specsOpen}
         onClose={() => setSpecsOpen(false)}
         lang={lang}
         t={t}
-        modelDisplayName={modelDisplayName}
-        QUALITY_EN={QUALITY_EN}
-        MODE_EN={MODE_EN}
-        specsEnabled={specsEnabled}
-        onToggleEnabled={toggleSpecsEnabled}
-        imgLocked={imgLocked}
-        onToggleImgLock={toggleImgLock}
-        vidLocked={vidLocked}
-        onToggleVidLock={toggleVidLock}
-        imageModels={imageModels}
-        currentImgModel={currentImgModel}
-        imgModelId={imgModelId}
-        onChangeImgModel={changeImgModel}
-        imgResVal={imgResVal}
-        imgAspectVal={imgAspectVal}
-        imgQualityVal={imgQualityVal}
-        imgCountVal={imgCountVal}
-        imageCounts={imageCounts}
-        onPatchImgBag={patchImgBag}
-        videoModes={videoModes}
-        currentVidMode={currentVidMode}
-        modeModels={modeModels}
-        currentVidModel={currentVidModel}
-        vidModeKey={vidModeKey}
-        onChangeVidMode={changeVidMode}
-        onChangeVidModel={changeVidModel}
-        vidResRows={vidResRows}
-        vidResVal={vidResVal}
-        vidDurVal={vidDurVal}
-        vidAspectVal={vidAspectVal}
-        vidSoundVal={vidSoundVal}
-        vidCountVal={vidCountVal}
-        vidDraftVal={vidDraftVal}
-        vidEraseVal={vidEraseVal}
-        videoAspects={videoAspects}
-        videoCounts={videoCounts}
-        onPatchVidBag={patchVidBag}
-        imgPreview={buildSpecLine('image', true)}
-        vidPreview={buildSpecLine('video', true)}
       />
 
       {toast && <div className="wrc-toast" role="status">{toast}</div>}

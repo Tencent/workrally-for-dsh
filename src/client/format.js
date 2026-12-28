@@ -72,7 +72,10 @@ export const paramRows = (item) => {
 };
 
 const sourceUrl = source => (typeof source === 'string' ? source : source?.url || source?.asset_url || '');
-const sourceAsset = source => (source && typeof source === 'object' ? source.asset_id || source.assetId || '' : '');
+const sourceAsset = source => String(typeof source === 'string' ? source
+  : source?.asset_id ?? source?.assetId ?? source?.id ?? '');
+const sameSession = (item, other) => other && item.id !== other.id
+  && (!item.sessionId || !other.sessionId || item.sessionId === other.sessionId);
 
 /**
  * 解析成果的参考素材：能在本会话找到的就带上对应成果，找不到的保留 URL 做缩略图。
@@ -80,14 +83,21 @@ const sourceAsset = source => (source && typeof source === 'object' ? source.ass
  */
 export const resolveSources = (item, items) => {
   const rows = [];
-  (item?.sources || []).forEach((source, index) => {
+  if (!Array.isArray(item?.sources) || !item.sources.length) return rows;
+  const byUrl = new Map();
+  const byId = new Map();
+  for (const other of items || []) {
+    if (!sameSession(item, other)) continue;
+    if (other.url && !byUrl.has(other.url)) byUrl.set(other.url, other);
+    const id = String(other.assetId ?? '');
+    if (id && !byId.has(id)) byId.set(id, other);
+  }
+  item.sources.forEach((source, index) => {
     const url = sourceUrl(source);
-    const assetId = sourceAsset(source);
-    const match = (items || []).find(other => other.id !== item.id
-      && ((url && other.url === url) || (assetId && other.assetId === assetId)));
+    const match = byId.get(sourceAsset(source)) || byUrl.get(url);
     if (match) {
       rows.push({ key: `${match.id}:${index}`, url: match.url, src: match.src || match.url, mediaType: match.mediaType, itemId: match.id });
-    } else if (url) {
+    } else if (typeof url === 'string' && /^(?:https?:\/\/|\/workrally\/|data:(?:image|video)\/|blob:)/i.test(url)) {
       rows.push({ key: `${url}:${index}`, url, src: url, mediaType: /\.(mp4|webm|mov)(\?|$)/i.test(url) ? 'video' : 'image', itemId: '' });
     }
   });
@@ -102,15 +112,10 @@ export const resolveDerived = (item, items) => {
   if (!item?.id) return [];
   const rows = [];
   for (const other of (items || [])) {
-    if (!other || other.id === item.id) continue;
+    if (!sameSession(item, other)) continue;
     const refs = Array.isArray(other.sources) ? other.sources : [];
-    const linked = refs.some((source) => {
-      const url = sourceUrl(source);
-      const assetId = sourceAsset(source);
-      const idRef = source && typeof source === 'object' ? source.id || '' : '';
-      return (item.url && url === item.url)
-        || (item.assetId && (assetId === item.assetId || idRef === item.assetId));
-    });
+    const linked = refs.some(source => (item.url && sourceUrl(source) === item.url)
+      || (item.assetId != null && item.assetId !== '' && sourceAsset(source) === String(item.assetId)));
     if (!linked) continue;
     rows.push({
       key: other.id,

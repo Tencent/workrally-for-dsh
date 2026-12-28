@@ -1,6 +1,6 @@
 /** WorkRally 原生工具适配。连接由本插件随包注册，执行交给 DSH 的工具服务。 */
 import { randomUUID } from 'node:crypto';
-import { withUserAgent } from './account.js';
+import { assetUrl, followMedia, isMediaUrl, readMedia } from './media.js';
 
 let serverNames = new Set(['workrally', 'workrally1']);
 
@@ -39,7 +39,8 @@ export const normalizeToolResult = (result) => {
   if (value?.structuredContent && typeof value.structuredContent === 'object') payloads.push(value.structuredContent);
   if (value && typeof value === 'object' && !value.content && !value.structuredContent) payloads.push(value);
   for (const text of texts) {
-    const raw = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+    let raw = text.trim().replace(/^```(?:json)?/i, '').trimStart();
+    if (raw.endsWith('```')) raw = raw.slice(0, -3).trimEnd();
     if (raw.length > 1000000) continue;
     try {
       const data = JSON.parse(raw);
@@ -60,22 +61,7 @@ const listTools = async (tools) => {
 /** 按 DSH 的 ToolExecution API 执行已登记的固定只读查询。 */
 export const readNativeTask = async (ctx, { serverName, taskId, sessionId, action = 'canvas_get_task' }, signal) => {
   if (!serverNames.has(serverName) || !isResultTool(action) || !taskId) throw new Error('没有可刷新的 WorkRally 任务');
-  const agent = ctx?.agents?.get?.(sessionId);
-  const definitions = await listTools(ctx?.tools);
-  const name = `mcp__${serverName}__${action}`;
-  if (!definitions.some(tool => tool?.name === name)) {
-    throw new Error('当前没有可用的 WorkRally 工具，请先在工作台登录 WorkRally');
-  }
-  if (typeof ctx?.tools?.execute !== 'function') throw new Error('DSH 原生工具执行服务不可用');
-  const id = randomUUID();
-  const response = await ctx.tools.execute({
-    calls: [{ type: 'tool-call', id, name, arguments: JSON.stringify({ task_id: taskId }) }],
-    signal,
-    ...(agent ? { agent } : {}),
-  });
-  const result = response?.results?.find(entry => entry.callId === id)?.result;
-  if (!result) throw new Error('DSH 原生工具没有返回任务结果');
-  return result;
+  return callNativeTool(ctx, { serverName, action, args: { task_id: taskId }, sessionId }, signal);
 };
 
 /** 执行任意已登记的只读 WorkRally 工具，返回 DSH 原始结果。 */
@@ -83,6 +69,7 @@ export const callNativeTool = async (ctx, { serverName, action, args = {}, sessi
   if (!serverNames.has(serverName) || typeof action !== 'string' || !action) throw new Error('没有可用的 WorkRally 工具');
   const agent = ctx?.agents?.get?.(sessionId);
   const definitions = await listTools(ctx?.tools);
+  signal?.throwIfAborted();
   const name = `mcp__${serverName}__${action}`;
   if (!definitions.some(tool => tool?.name === name)) {
     throw new Error('当前没有可用的 WorkRally 工具，请先在工作台登录 WorkRally');
@@ -95,7 +82,7 @@ export const callNativeTool = async (ctx, { serverName, action, args = {}, sessi
     ...(agent ? { agent } : {}),
   });
   const result = response?.results?.find(entry => entry.callId === id)?.result;
-  if (!result) throw new Error('DSH 原生工具没有返回结果');
+  if (!result) throw new Error(isResultTool(action) ? 'DSH 原生工具没有返回任务结果' : 'DSH 原生工具没有返回结果');
   return result;
 };
 
@@ -196,47 +183,22 @@ export const readNativeCanvases = async (ctx, signal) => {
 
   const server = manageDef.serverName;
   const hasTool = action => defs.some(tool => tool?.name === `mcp__${server}__${action}`);
-  const timeoutSig = () => (signal ? AbortSignal.any([signal, AbortSignal.timeout(20_000)]) : AbortSignal.timeout(20_000));
+  const timeout = AbortSignal.timeout(20_000);
+  const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
 
-  const listCallId = randomUUID();
-  const urlCallId = randomUUID();
-  const whoCallId = randomUUID();
-  const projCallId = randomUUID();
+  const calls = [];
+  const add = (action, args) => {
+    if (!hasTool(action)) return;
+    const id = randomUUID();
+    calls.push({ type: 'tool-call', id, name: `mcp__${server}__${action}`, arguments: JSON.stringify(args) });
+    return id;
+  };
+  const listCallId = add('canvas_manage', { action: 'list', page: 1, page_size: 100 });
+  const urlCallId = add('workrally_url', { action: 'build', query: '无限画布管理' });
+  const whoCallId = add('who_am_i', {});
+  const projCallId = add('project_list', { page: 1, page_size: 100 });
 
-  const calls = [
-    {
-      type: 'tool-call',
-      id: listCallId,
-      name: `mcp__${server}__canvas_manage`,
-      arguments: JSON.stringify({ action: 'list', page: 1, page_size: 100 }),
-    },
-  ];
-  if (hasTool('workrally_url')) {
-    calls.push({
-      type: 'tool-call',
-      id: urlCallId,
-      name: `mcp__${server}__workrally_url`,
-      arguments: JSON.stringify({ action: 'build', query: '无限画布管理' }),
-    });
-  }
-  if (hasTool('who_am_i')) {
-    calls.push({
-      type: 'tool-call',
-      id: whoCallId,
-      name: `mcp__${server}__who_am_i`,
-      arguments: '{}',
-    });
-  }
-  if (hasTool('project_list')) {
-    calls.push({
-      type: 'tool-call',
-      id: projCallId,
-      name: `mcp__${server}__project_list`,
-      arguments: JSON.stringify({ page: 1, page_size: 100 }),
-    });
-  }
-
-  const response = await ctx.tools.execute({ calls, signal: timeoutSig() });
+  const response = await ctx.tools.execute({ calls, signal: deadline });
   const getPayloads = (callId) => {
     const res = response?.results?.find(entry => entry.callId === callId)?.result;
     return res ? normalizeToolResult(res) : { payloads: [], error: 'missing' };
@@ -246,15 +208,16 @@ export const readNativeCanvases = async (ctx, signal) => {
   if (normalized.error) throw new Error(normalized.error);
 
   let manager = 'https://workrally.qq.com/toolbox/canvas-manager';
-  if (hasTool('workrally_url')) {
+  if (urlCallId) {
     const urlNorm = getPayloads(urlCallId);
     const built = urlNorm.payloads.find(p => typeof p?.url === 'string' && p.url.startsWith('https://'))?.url;
-    if (built) manager = built;
+    const target = URL.parse(built);
+    if (target?.origin === 'https://workrally.qq.com' && !target.username && !target.password) manager = target.href;
   }
-  const editorPrefix = manager.replace(/\/canvas-manager\/?$/, '/canvas/');
+  const editorPrefix = 'https://workrally.qq.com/toolbox/canvas/';
 
   let account = null;
-  if (hasTool('who_am_i')) {
+  if (whoCallId) {
     const whoNorm = getPayloads(whoCallId);
     const info = whoNorm.payloads[0]?.userInfo || whoNorm.payloads[0];
     if (info) {
@@ -276,7 +239,7 @@ export const readNativeCanvases = async (ctx, signal) => {
           name: `mcp__${server}__corp_member_quota_list`,
           arguments: JSON.stringify({ page: 1, page_size: 100 }),
         }],
-        signal: timeoutSig(),
+        signal: deadline,
       });
       const qNorm = normalizeToolResult(qRes?.results?.[0]?.result);
       const members = qNorm.payloads.find(p => Array.isArray(p?.members))?.members || [];
@@ -288,7 +251,7 @@ export const readNativeCanvases = async (ctx, signal) => {
   }
 
   const projectGroups = [];
-  if (hasTool('project_list')) {
+  if (projCallId) {
     const projNorm = getPayloads(projCallId);
     const pList = projNorm.payloads.find(p => Array.isArray(p?.project_list))?.project_list || [];
     for (const gp of pList) {
@@ -300,11 +263,18 @@ export const readNativeCanvases = async (ctx, signal) => {
   const groupNameMap = new Map(projectGroups.map(g => [g.id, g.name]));
 
   const payload = normalized.payloads.find(p => Array.isArray(p?.list)) || normalized.payloads[0] || {};
-  const rawItems = [...(Array.isArray(payload.list) ? payload.list : [])];
-  const totalCount = Number(payload?.page_info?.total) || rawItems.length;
-
-  // 若总画布数超过 100，继续翻页拉齐该账号下的全部画布
-  for (let page = 2; rawItems.length < totalCount && page <= 5; page++) {
+  const entries = new Map();
+  const append = list => {
+    for (const entry of list || []) {
+      const id = (entry?.project || entry)?.id;
+      if (typeof id === 'string' && id.trim() && !entries.has(id.trim())) entries.set(id.trim(), entry);
+    }
+  };
+  append(Array.isArray(payload.list) ? payload.list : []);
+  const total = Number(payload.page_info?.total);
+  // 以服务端总数为界。重复页或空页结束读取，避免上游忽略 page 时无限请求。
+  for (let page = 2; Number.isSafeInteger(total) && entries.size < total && page <= total; page++) {
+    deadline.throwIfAborted();
     const nextId = randomUUID();
     const nextRes = await ctx.tools.execute({
       calls: [{
@@ -313,15 +283,18 @@ export const readNativeCanvases = async (ctx, signal) => {
         name: `mcp__${server}__canvas_manage`,
         arguments: JSON.stringify({ action: 'list', page, page_size: 100 }),
       }],
-      signal: timeoutSig(),
+      signal: deadline,
     });
-    const nextNorm = normalizeToolResult(nextRes?.results?.[0]?.result);
-    const more = nextNorm.payloads.find(p => Array.isArray(p?.list))?.list || [];
-    if (!more.length) break;
-    rawItems.push(...more);
+    const result = nextRes?.results?.find(entry => entry.callId === nextId)?.result;
+    if (!result) throw new Error('画布分页读取失败');
+    const next = normalizeToolResult(result);
+    if (next.error) throw new Error(next.error);
+    const before = entries.size;
+    append(next.payloads.find(p => Array.isArray(p?.list))?.list);
+    if (entries.size === before) break;
   }
 
-  const projects = rawItems
+  const projects = [...entries.values()]
     .map((entry) => {
       const p = entry?.project || entry;
       const id = typeof p?.id === 'string' ? p.id.trim() : '';
@@ -417,55 +390,19 @@ const parseDraftTree = (value) => {
   }
 };
 const CANVAS_ASSET_ID = /^[\w-]{1,80}$/;
-const ASSET_FILE_HOSTS = new Set(['workrally.qq.com', 'cdn.workrally.qq.com', 'zenvideo.gtimg.com', 'zenvideo-pro.gtimg.com']);
 const ASSET_FILE_LIMIT = 200 * 1024 * 1024;
 let assetFetcher = globalThis.fetch;
 
 export const configureAssetFetcher = (fetchImpl) => { assetFetcher = fetchImpl || globalThis.fetch; };
 
-export const isAssetFileUrl = (value) => {
-  try {
-    const url = new URL(value);
-    return url.protocol === 'https:' && ASSET_FILE_HOSTS.has(url.hostname) && !url.username && !url.password
-      && (!url.port || url.port === '443');
-  } catch {
-    return false;
-  }
-};
-
-/** 下载地址优先。短链可以做第一跳，最终文件必须落在 WorkRally 或腾讯视频 CDN。 */
-export const pickAssetFileUrl = (payloads, assetId) => {
-  const want = String(assetId || '');
-  const ranked = [];
-  const visit = (node, matched, depth) => {
-    if (!node || typeof node !== 'object' || depth > 12) return;
-    if (Array.isArray(node)) {
-      node.forEach(entry => visit(entry, matched, depth + 1));
-      return;
-    }
-    const id = String(node.asset_id || node.assetId || node.id || '');
-    const now = matched || Boolean(want && id === want);
-    const details = node.asset_details && typeof node.asset_details === 'object' ? node.asset_details : null;
-    if (now || !want) {
-      const bag = details || node;
-      if (typeof bag.download_url === 'string') ranked.push(bag.download_url);
-      if (typeof bag.downloadUrl === 'string') ranked.push(bag.downloadUrl);
-      if (typeof bag.url === 'string') ranked.push(bag.url);
-    }
-    for (const [key, value] of Object.entries(node)) {
-      if (key === 'asset_details') continue;
-      if (value && typeof value === 'object') visit(value, now, depth + 1);
-    }
-  };
-  (Array.isArray(payloads) ? payloads : []).forEach(payload => visit(payload, false, 0));
-  return ranked.find(isAssetFileUrl) || '';
-};
+export { isMediaUrl as isAssetFileUrl };
+export const pickAssetFileUrl = (payloads, assetId) => assetUrl(payloads, assetId);
 
 /** 把 asset_search 回执收成画布媒资卡片。封面优先用海报，图片才回退到会跳转的短链。 */
 export const normalizeCanvasAssets = (payloads) => {
   const payload = (Array.isArray(payloads) ? payloads : []).find(item => Array.isArray(item?.assets)) || {};
   const assets = [];
-  for (const asset of payload.assets) {
+  for (const asset of payload.assets || []) {
     if (!asset || typeof asset.id !== 'string' || !asset.id) continue;
     const details = asset.asset_details && typeof asset.asset_details === 'object' ? asset.asset_details : {};
     const type = ASSET_TYPES.has(asset.type) ? asset.type : 'image';
@@ -497,30 +434,17 @@ export const normalizeCanvasAssets = (payloads) => {
   };
 };
 
-/** 只读当前账号在无限画布里生成并入库的媒资，可按画布收窄。 */
-export const readNativeAssets = async (ctx, { page = 1, materialType = '', canvasId = '', keyword = '' } = {}, signal) => {
+async function assetPayloads(ctx, action, args, signal) {
   const defs = await listTools(ctx?.tools);
-  const searchDef = defs.map(tool => workrallyTool(tool?.name)).find(item => item?.action === 'asset_search');
-  if (!searchDef) throw new Error('尚未连接 WorkRally 账号，请先点击登录绑定你的账号');
+  const tool = defs.map(tool => workrallyTool(tool?.name)).find(item => item?.action === action);
+  if (!tool) throw new Error('尚未连接 WorkRally 账号，请先点击登录绑定你的账号');
   if (typeof ctx?.tools?.execute !== 'function') throw new Error('DSH 原生工具执行服务不可用');
-  const args = {
-    channel: ['toolbox_canvas'],
-    artifact_type: [0],
-    sort_field: 1,
-    sort_order: 1,
-    page: Math.min(500, Math.max(1, Number(page) || 1)),
-    page_size: 24,
-  };
-  if (ASSET_TYPES.has(materialType)) args.material_type = [materialType];
-  if (CANVAS_ASSET_ID.test(canvasId)) args.canvas_project_id = [canvasId];
-  const query = String(keyword || '').trim().slice(0, 80);
-  if (query) args.keyword = query;
   const id = randomUUID();
   const response = await ctx.tools.execute({
     calls: [{
       type: 'tool-call',
       id,
-      name: `mcp__${searchDef.serverName}__asset_search`,
+      name: `mcp__${tool.serverName}__${action}`,
       arguments: JSON.stringify(args),
     }],
     signal: signal || AbortSignal.timeout(20_000),
@@ -529,7 +453,24 @@ export const readNativeAssets = async (ctx, { page = 1, materialType = '', canva
   if (!result) throw new Error('媒资读取失败');
   const normalized = normalizeToolResult(result);
   if (normalized.error) throw new Error(normalized.error);
-  return normalizeCanvasAssets(normalized.payloads);
+  return normalized.payloads;
+}
+
+/** 只读当前账号在无限画布里生成并入库的媒资，可按画布收窄。 */
+export const readNativeAssets = async (ctx, { page = 1, materialType = '', canvasId = '', keyword = '' } = {}, signal) => {
+  const args = {
+    channel: ['toolbox_canvas'],
+    artifact_type: [0],
+    sort_field: 1,
+    sort_order: 1,
+    page: Math.min(500, Math.max(1, Math.trunc(Number(page)) || 1)),
+    page_size: 24,
+  };
+  if (ASSET_TYPES.has(materialType)) args.material_type = [materialType];
+  if (CANVAS_ASSET_ID.test(canvasId)) args.canvas_project_id = [canvasId];
+  const query = String(keyword || '').trim().slice(0, 80);
+  if (query) args.keyword = query;
+  return normalizeCanvasAssets(await assetPayloads(ctx, 'asset_search', args, signal));
 };
 
 /** 打开详情时补提示词：先看素材本身，再按画布草稿里同一素材编号查找。 */
@@ -600,50 +541,15 @@ const assetTitle = (payloads, assetId) => {
 /** 按素材 ID 向当前账号取下载地址和文件名，不接收调用方传入的任意网址。 */
 export const readAssetDownloadTarget = async (ctx, assetId, signal) => {
   if (!CANVAS_ASSET_ID.test(assetId)) throw Object.assign(new Error('素材编号无效'), { status: 400 });
-  const defs = await listTools(ctx?.tools);
-  const detailDef = defs.map(tool => workrallyTool(tool?.name)).find(item => item?.action === 'asset_detail');
-  if (!detailDef) throw new Error('尚未连接 WorkRally 账号，请先点击登录绑定你的账号');
-  if (typeof ctx?.tools?.execute !== 'function') throw new Error('DSH 原生工具执行服务不可用');
-  const id = randomUUID();
-  const response = await ctx.tools.execute({
-    calls: [{
-      type: 'tool-call',
-      id,
-      name: `mcp__${detailDef.serverName}__asset_detail`,
-      arguments: JSON.stringify({ asset_ids: [assetId] }),
-    }],
-    signal: signal || AbortSignal.timeout(20_000),
-  });
-  const result = response?.results?.find(entry => entry.callId === id)?.result;
-  if (!result) throw new Error('媒资读取失败');
-  const normalized = normalizeToolResult(result);
-  if (normalized.error) throw new Error(normalized.error);
-  const url = pickAssetFileUrl(normalized.payloads, assetId);
+  const payloads = await assetPayloads(ctx, 'asset_detail', { asset_ids: [assetId] }, signal);
+  const url = pickAssetFileUrl(payloads, assetId);
   if (!url) throw Object.assign(new Error('没有可下载的文件'), { status: 404 });
-  return { url, title: assetTitle(normalized.payloads, assetId) };
-};
-
-/** 跟随短链，每跳都必须落在允许的域名上。最终响应留给调用方读取或取消。 */
-const followAssetUrl = async (startUrl, signal) => {
-  if (!isAssetFileUrl(startUrl)) throw Object.assign(new Error('下载地址不在允许范围内'), { status: 400 });
-  if (typeof assetFetcher !== 'function') throw new Error('下载不可用');
-  let url = startUrl;
-  let response;
-  for (let hop = 0; hop <= 4; hop += 1) {
-    if (!isAssetFileUrl(url)) throw Object.assign(new Error('下载地址不在允许范围内'), { status: 400 });
-    response = await assetFetcher(url, { headers: withUserAgent(), redirect: 'manual', signal });
-    if (![301, 302, 303, 307, 308].includes(response.status)) break;
-    const location = response.headers.get('location');
-    await response.body?.cancel();
-    if (!location || hop === 4) throw new Error('下载重定向次数过多');
-    url = new URL(location, url).href;
-  }
-  return { url, response };
+  return { url, title: assetTitle(payloads, assetId) };
 };
 
 /** 解析出可直接播放的音视频地址，不把文件读进内存。 */
 export const resolveAssetPlaybackUrl = async (startUrl, signal) => {
-  const { url, response } = await followAssetUrl(startUrl, signal);
+  const { url, response } = await followMedia(startUrl, assetFetcher, signal);
   const mime = String(response?.headers?.get('content-type') || '').split(';')[0].trim().toLowerCase();
   await response?.body?.cancel?.();
   if (!response?.ok || !/^(video|audio)\//.test(mime)) throw new Error('响应不是可播放的音视频');
@@ -652,30 +558,11 @@ export const resolveAssetPlaybackUrl = async (startUrl, signal) => {
 
 /** 跟随短链跳转，只接受图片、视频、音频，并限制 200 MB。 */
 export const downloadAssetFile = async (startUrl, signal) => {
-  const { response } = await followAssetUrl(startUrl, signal);
+  const { response } = await followMedia(startUrl, assetFetcher, signal);
   const mime = String(response?.headers?.get('content-type') || '').split(';')[0].trim().toLowerCase();
   if (!response?.ok || !/^(image|video|audio)\//.test(mime) || !response.body?.getReader) {
     await response?.body?.cancel?.();
     throw new Error('响应不是可下载的媒体文件');
   }
-  const declared = Number(response.headers.get('content-length'));
-  if (declared > ASSET_FILE_LIMIT) {
-    await response.body.cancel();
-    throw Object.assign(new Error('文件超过 200 MB'), { status: 413 });
-  }
-  const reader = response.body.getReader();
-  const chunks = [];
-  let size = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > ASSET_FILE_LIMIT) throw Object.assign(new Error('文件超过 200 MB'), { status: 413 });
-      chunks.push(Buffer.from(value));
-    }
-  } finally {
-    await reader.cancel().catch(() => {});
-  }
-  return { bytes: Buffer.concat(chunks, size), mime };
+  return { bytes: await readMedia(response, ASSET_FILE_LIMIT), mime };
 };

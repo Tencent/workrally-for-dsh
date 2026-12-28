@@ -1,19 +1,10 @@
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 
 import { kindLabel, paramRows, resolveDerived, resolveSources, revisionDraft, timeLabel } from './format.js';
 import { BackIcon, BookmarkFilledIcon, BookmarkIcon, CopyIcon, EditIcon, InsertIcon, LayersIcon, PlayIcon } from './icons.js';
 
-const copyFallback = (text) => {
-  const area = document.createElement('textarea');
-  area.value = text;
-  area.setAttribute('readonly', '');
-  area.style.position = 'fixed';
-  area.style.left = '-9999px';
-  document.body.appendChild(area);
-  area.select();
-  try { document.execCommand('copy'); } finally { area.remove(); }
-};
+import { copyText } from './clipboard.js';
 
 const Stage = ({ item }) => {
   if (item.mediaType === 'video') return <video src={item.src} controls playsInline preload="metadata" />;
@@ -69,17 +60,13 @@ export const Detail = ({
   const run = (label, work) => {
     Promise.resolve().then(work).then(() => report(label)).catch((error) => report(error?.message || '操作失败', 'error'));
   };
-  const copy = () => run('提示词已复制', () => {
-    if (navigator.clipboard?.writeText) {
-      return navigator.clipboard.writeText(item.prompt).catch(() => copyFallback(item.prompt));
-    }
-    copyFallback(item.prompt);
-    return undefined;
+  const copy = () => run('提示词已复制', async () => {
+    if (!await copyText(item.prompt)) throw new Error('复制失败');
   });
 
   const params = paramRows(item);
-  const sources = resolveSources(item, items);
-  const derived = resolveDerived(item, items);
+  const sources = useMemo(() => resolveSources(item, items), [item, items]);
+  const derived = useMemo(() => resolveDerived(item, items), [item, items]);
   const meta = [kindLabel(item.mediaType), timeLabel(item.at)].filter(Boolean).join(' · ');
 
   return (

@@ -2,6 +2,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { cachedRead } from './feed.js';
 import { withUserAgent } from './account.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -43,8 +44,6 @@ const CAT_LABELS = {
   中长发: { label: '中长发', labelEn: 'Mid-Long' },
   长发: { label: '长发', labelEn: 'Long Hair' },
 };
-
-const cache = new Map();
 
 const buildAssetUrls = (path) => {
   const raw = String(path || '').trim();
@@ -124,8 +123,6 @@ const summarize = (key, items) => {
   };
 };
 
-export const resetNvzhuangCache = () => cache.clear();
-
 const readBundledRows = (localName) => {
   const file = join(BUNDLED_DIR, localName);
   if (!existsSync(file)) return null;
@@ -137,11 +134,7 @@ const readBundledRows = (localName) => {
   }
 };
 
-export const loadNvzhuangLibrary = async (lib = 'real', fetchImpl) => {
-  const key = SOURCES[lib] ? lib : 'real';
-  const hit = cache.get(key);
-  if (hit && Date.now() - hit.at < TTL_MS) return hit.data;
-
+const loadLibrary = async (key, fetchImpl) => {
   const { file, local, varName } = SOURCES[key];
 
   // 默认优先读取随包 JSON（零网络延迟，不受 GitHub Pages 连通性影响）。
@@ -149,7 +142,6 @@ export const loadNvzhuangLibrary = async (lib = 'real', fetchImpl) => {
     const localRows = readBundledRows(local);
     if (localRows) {
       const data = summarize(key, normalizeNvzhuangItems(localRows, key));
-      cache.set(key, { at: Date.now(), data });
       return data;
     }
   }
@@ -174,12 +166,17 @@ export const loadNvzhuangLibrary = async (lib = 'real', fetchImpl) => {
         continue;
       }
       const data = summarize(key, items);
-      cache.set(key, { at: Date.now(), data });
       return data;
     } catch (err) {
       lastError = err;
     }
   }
-  if (hit) return hit.data;
   throw lastError || new Error('服装图库读取失败');
 };
+
+const libraries = new Map(Object.keys(SOURCES).map(key => [
+  key, cachedRead(fetchImpl => loadLibrary(key, fetchImpl), TTL_MS),
+]));
+export const resetNvzhuangCache = () => libraries.forEach(entry => entry.reset());
+export const loadNvzhuangLibrary = (lib, fetchImpl) =>
+  (libraries.get(lib) || libraries.get('real')).read(fetchImpl);

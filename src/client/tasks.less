@@ -1,0 +1,115 @@
+// 任务区跟随工作台皮肤，独立于宿主当前主题。
+.wrc-lib-tasks-box {
+  --dsw-alias-label-primary: var(--ink);
+  --dsw-alias-label-secondary: var(--muted);
+  --dsw-alias-label-tertiary: var(--muted);
+  --dsw-alias-state-error-primary: var(--danger);
+  --dsw-alias-state-success-primary: var(--ok);
+  --dsw-alias-state-warn-primary: var(--warn);
+  --dsw-alias-state-idle-primary: var(--faint);
+  --dsw-alias-border-l1: var(--line);
+  --dsw-alias-border-l3: var(--line-hover);
+  padding: 6px 12px;
+
+  .wr-task-head, .wr-task-toggle {
+    display: flex;
+    align-items: center;
+    gap: 4px 10px;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .wr-task-head button {
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    min-height: 30px;
+    color: var(--muted);
+    cursor: pointer;
+    line-height: 1.5;
+    white-space: nowrap;
+
+    &:hover {
+      color: var(--ink);
+    }
+  }
+
+  .wr-task-toggle {
+    flex: 1;
+    flex-wrap: wrap;
+    min-width: 0;
+    padding: 2px 0;
+
+    strong {
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    svg {
+      flex: none;
+      margin-right: -5px;
+    }
+
+    &[aria-expanded='true'] svg {
+      transform: rotate(90deg);
+    }
+  }
+
+  .wr-task-issues {
+    color: var(--danger);
+  }
+
+  .wr-task-all {
+    padding: 0 6px;
+    flex: none;
+
+    &:hover {
+      background: var(--soft-fill);
+    }
+  }
+
+  .wr-tasks {
+    max-height: clamp(130px, 32vh, 320px);
+    overflow-y: auto;
+    scrollbar-width: thin;
+
+    &:focus-visible {
+      outline: 2px solid var(--lime-ring);
+      outline-offset: 1px;
+    }
+  }
+
+  .wr-task {
+    padding: 8px 4px 8px 0;
+    column-gap: 8px;
+    border-top: 1px solid var(--line);
+
+    &__meta {
+      overflow-wrap: anywhere;
+    }
+
+    &__bar {
+      margin-top: 2px;
+
+      > span {
+        background: var(--lime);
+      }
+    }
+
+    &__error {
+      display: block;
+      overflow-wrap: anywhere;
+    }
+
+    &__copy-err {
+      font-size: 11px;
+      height: 24px;
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wrc-lib-tasks-box .wr-task__bar > span {
+    transition: none;
+  }
+}

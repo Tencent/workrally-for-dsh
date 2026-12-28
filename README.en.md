@@ -84,9 +84,8 @@ dsh plugin --profile desktop remove dsh-workrally
      sill."
    - "Turn this script into a 30-second brand film."
    - "Clean up my WorkRally canvas."
-4. **Watch progress & results** on the "Tasks" tab in the workbench.
-5. **Find inspiration** on the "Inspiration" tab. Pick a template, click
-   *Generate*, and the prompt is prefilled into the input box.
+4. **Create a draft** in Create & templates. Choose Image, Video, or Storyboard and enter a brief. Click Add to draft or press Cmd/Ctrl + Enter. Review and send in DeepSeek. Without an active chat you can copy the prompt.
+5. **Follow progress** in Library. The right sidebar starts here and remembers its last view separately from the main panel. Expand all tasks or collapse the summary to focus on your results.
 
 ## Feature overview
 
@@ -99,7 +98,7 @@ dsh plugin --profile desktop remove dsh-workrally
 | 🖼️ **Gallery** | Browse images and videos with prompts, parameters and reference media. |
 | ✏️ **Continue creating** | "Insert into chat" / "Iterate from this" write back into the input box without auto-sending. |
 | 💡 **Inspiration templates** | Curated WorkRally video templates filtered by category, with hover previews. |
-| 🌗 **Light / dark theme** | Follows the DSH theme, available in both the right sidebar and the main panel. |
+| 🌗 **Light / dark theme** | Choose a theme in the main panel or in the sidebar settings. |
 
 ## Usage
 
@@ -126,13 +125,12 @@ dsh plugin --profile desktop remove dsh-workrally
 - "Refresh progress" queries status of recorded tasks; it never resubmits
   generation.
 
-### Inspiration
+### Create & templates
 
-- Templates are the same set as WorkRally's open platform page
-  (<https://workrally.qq.com/open-api>).
-- Clicking *Generate* fills the prompt and reference links into the current
-  conversation — **it does not auto-send**. Sending the message consumes
-  WorkRally credits.
+- Browse collections from the [WorkRally platform](https://workrally.qq.com/open-api). Edit a prompt in the preview, restore the original, copy it, or save a recipe.
+- Adding a draft appends to existing text. Review and send it in DeepSeek before generation starts. WorkRally generation uses credits.
+- Combine up to four references. Template covers use links. Library and Media images use attachments. First-Last Frame requires exactly two references and lets you swap their order. Changing chats or emptying the tray clears the note and mode.
+- The tray loads all files before attaching them together. If the text fails afterwards, retry just the text.
 
 ## Creative skills
 

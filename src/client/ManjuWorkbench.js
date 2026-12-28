@@ -1,5 +1,7 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 
+import { copyText } from './clipboard.js';
+import { ModeGrid, QuickCommands, useSkill } from './WorkbenchControls.js';
 import { CloseIcon, SearchIcon } from './icons.js';
 import { loadManjuSkill } from './store.js';
 
@@ -43,21 +45,6 @@ const QUICK_COMMANDS = [
   { label: '改设定…', text: '改：' },
 ];
 
-const copyText = (text, onDone) => {
-  if (!text) return;
-  navigator.clipboard?.writeText?.(text).then(onDone).catch(() => {
-    const area = document.createElement('textarea');
-    area.value = text;
-    area.setAttribute('readonly', '');
-    area.style.position = 'fixed';
-    area.style.left = '-9999px';
-    document.body.appendChild(area);
-    area.select();
-    try { if (document.execCommand('copy')) onDone?.(); } catch { /* ignore */ }
-    area.remove();
-  });
-};
-
 export const ManjuWorkbench = ({ lang = 'zh', onPush, onSay }) => {
   const [cat, setCat] = useState('all');
   const [query, setQuery] = useState('');
@@ -66,11 +53,7 @@ export const ManjuWorkbench = ({ lang = 'zh', onPush, onSay }) => {
   const [episodes, setEpisodes] = useState('30');
   const [minutes, setMinutes] = useState('4');
   const [aspect, setAspect] = useState('9:16 竖屏');
-  const [skillContent, setSkillContent] = useState('');
-  const [loading, setLoading] = useState(false);
-  const [loadErr, setLoadErr] = useState('');
   const [showPreview, setShowPreview] = useState(false);
-  const cacheRef = useRef(new Map());
 
   const shown = useMemo(() => {
     const kw = query.trim().toLowerCase();
@@ -85,31 +68,7 @@ export const ManjuWorkbench = ({ lang = 'zh', onPush, onSay }) => {
 
   const current = MANJU_ITEMS.find(item => item.id === selectedId) || MANJU_ITEMS[0];
 
-  useEffect(() => {
-    const id = current.id;
-    const hit = cacheRef.current.get(id);
-    if (hit) {
-      setSkillContent(hit);
-      setLoadErr('');
-      setLoading(false);
-      return undefined;
-    }
-    const ac = new AbortController();
-    setLoading(true);
-    setLoadErr('');
-    loadManjuSkill(id, { signal: ac.signal })
-      .then((skill) => {
-        cacheRef.current.set(id, skill.content);
-        setSkillContent(skill.content);
-      })
-      .catch((err) => {
-        if (err?.name === 'AbortError') return;
-        setLoadErr(err?.message || '模板读取失败');
-        setSkillContent('');
-      })
-      .finally(() => setLoading(false));
-    return () => ac.abort();
-  }, [current.id]);
+  const { skillContent, loading, loadErr } = useSkill(current.id, loadManjuSkill);
 
   const composePayload = (withIdea) => {
     if (!skillContent) return '';
@@ -176,25 +135,7 @@ export const ManjuWorkbench = ({ lang = 'zh', onPush, onSay }) => {
       </div>
 
       <div className="wrc-manju-body">
-        <div className="wrc-manju-grid" role="listbox" aria-label="漫剧题材列表">
-          {shown.map(item => (
-            <button
-              key={item.id}
-              type="button"
-              role="option"
-              aria-selected={item.id === current.id}
-              className="wrc-manju-card"
-              data-on={item.id === current.id ? '1' : '0'}
-              onClick={() => setSelectedId(item.id)}
-            >
-              <div className="wrc-manju-card-top">
-                <strong>{item.title}</strong>
-                <span className="wrc-custom-tag">{item.tag}</span>
-              </div>
-              <p>{item.summary}</p>
-            </button>
-          ))}
-        </div>
+        <ModeGrid items={shown} current={current} onSelect={setSelectedId} label="漫剧题材列表" />
 
         <aside className="wrc-manju-detail">
           <div className="wrc-manju-detail-top">
@@ -280,18 +221,7 @@ export const ManjuWorkbench = ({ lang = 'zh', onPush, onSay }) => {
             </button>
           </div>
 
-          <div className="wrc-manju-cmds">
-            <span>常用指令：</span>
-            {QUICK_COMMANDS.map(cmd => (
-              <button
-                key={cmd.label}
-                type="button"
-                onClick={() => onPush?.(cmd.text, `指令「${cmd.label}」`)}
-              >
-                {cmd.label}
-              </button>
-            ))}
-          </div>
+          <QuickCommands commands={QUICK_COMMANDS} onPush={onPush} />
 
           {loadErr ? <p className="wrc-custom-err">{loadErr}</p> : null}
 

@@ -27,10 +27,9 @@ const currentSessionId = (ctx) => {
   const sessions = ctx.get?.('sessions');
   const list = sessions?.list?.getSnapshot?.() || sessions?.getSnapshot?.();
   const rows = Object.values(list?.byId || {});
-  const main = rows.find(row => (row?.retainedBy?.mainView ?? 0) > 0);
-  if (main?.id) return main.id;
-  const retained = rows.find(row => Object.values(row?.retainedBy || {}).some(count => count > 0));
-  return retained?.id || rows[0]?.id || '';
+  // 右栏和历史页也可能持有会话。没有唯一主视图时不向任一历史对话写入。
+  const main = rows.filter(row => (row?.retainedBy?.mainView ?? 0) > 0);
+  return main.length === 1 ? main[0].id || '' : '';
 };
 
 const installStyle = (ctx) => {

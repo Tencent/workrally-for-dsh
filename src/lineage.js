@@ -1,71 +1,68 @@
-/**
- * 把同一会话里的生成结果按明确引用关系串成谱系。
- * 引用只认提交参数里的参考字段（地址、素材编号或带 url/asset_id 的对象），不扫描提示词。
- * 一条链是从根到叶子的路径：先有的图，接到后来引用它的图或视频。
- */
-
-const referenceKeys = (source) => {
-  if (typeof source === 'string') return [source];
-  if (!source || typeof source !== 'object') return [];
-  return [source.url, source.asset_id, source.assetId, source.id].filter(value => typeof value === 'string' && value);
-};
-
-function timeOf(item) {
-  const value = Date.parse(item?.at || '');
-  return Number.isNaN(value) ? 0 : value;
+/** 仅同一会话、明确参考字段、时间不晚于当前项的素材可成为父节点。 */
+function parentOf(item, byKey, times) {
+  for (const source of Array.isArray(item.sources) ? item.sources : []) {
+    const keys = typeof source === 'string' ? [source] : [source?.url, source?.asset_url, source?.asset_id, source?.assetId, source?.id];
+    for (const key of keys) {
+      const parent = byKey.get(String(key ?? ''));
+      if (parent && parent !== item && times.get(parent) <= times.get(item)) return parent;
+    }
+  }
 }
 
 export function buildLineage(items) {
-  const groups = new Map();
-  for (const item of items) {
-    if (!item?.sessionId || !item.url) continue;
-    if (!groups.has(item.sessionId)) groups.set(item.sessionId, []);
-    groups.get(item.sessionId).push(item);
-  }
+  const groups = Map.groupBy(items.filter(item => item?.sessionId && item.url), item => item.sessionId);
   const sessions = [];
   for (const [sessionId, group] of groups) {
-    sessions.push({
-      sessionId,
-      updatedAt: group.reduce((latest, item) => Math.max(latest, timeOf(item)), 0),
-      chains: chainsOf(group),
-    });
+    const times = new Map();
+    const byKey = new Map();
+    let updatedAt = 0;
+    for (const item of group) {
+      const time = Date.parse(item.at || '') || 0;
+      times.set(item, time);
+      updatedAt = Math.max(updatedAt, time);
+      for (const key of [item.url, item.assetId]) {
+        const id = String(key ?? '');
+        if (id && !byKey.has(id)) byKey.set(id, item);
+      }
+    }
+    sessions.push({ sessionId, updatedAt, chains: chainsOf(group, times, byKey) });
   }
-  sessions.sort((a, b) => b.updatedAt - a.updatedAt);
-  return { sessions };
+  return { sessions: sessions.sort((a, b) => b.updatedAt - a.updatedAt) };
 }
 
-function chainsOf(group) {
-  const byKey = new Map();
+function chainsOf(group, times, byKey) {
+  const parents = new Map();
+  const roots = [];
   for (const item of group) {
-    for (const key of [item.url, item.assetId]) if (key && !byKey.has(key)) byKey.set(key, item);
+    const parent = parentOf(item, byKey, times);
+    if (parent) parents.set(item, parent);
+    else roots.push(item);
   }
-  const children = new Map(group.map(item => [item.id, []]));
-  const hasParent = new Set();
+  // 同时间或缺失时间的引用可能成环。每个环仅断开一条边，保留旁支和其它独立树。
+  const visited = new Map();
   for (const item of group) {
-    const sources = Array.isArray(item.sources) ? item.sources : [];
-    const parent = sources.flatMap(referenceKeys).map(key => byKey.get(key)).find(found => found && found.id !== item.id && timeOf(found) <= timeOf(item));
-    if (!parent) continue;
-    children.get(parent.id).push(item);
-    hasParent.add(item.id);
+    let node = item;
+    while (node && !visited.has(node)) {
+      visited.set(node, item);
+      node = parents.get(node);
+    }
+    if (node && visited.get(node) === item) {
+      parents.delete(node);
+      roots.push(node);
+    }
   }
-  for (const list of children.values()) list.sort((a, b) => timeOf(a) - timeOf(b));
-  const roots = group.filter(item => !hasParent.has(item.id)).sort((a, b) => timeOf(b) - timeOf(a));
+  const children = Map.groupBy(parents.keys(), item => parents.get(item));
+  const byTime = (a, b) => times.get(a) - times.get(b);
+  const stack = roots.sort((a, b) => byTime(b, a)).reverse().map(item => ({ item, depth: 0 }));
   const chains = [];
-  const walk = (node, prefix, seen) => {
-    if (seen.has(node.id)) {
-      chains.push(prefix);
-      return;
-    }
-    const nextSeen = new Set(seen);
-    nextSeen.add(node.id);
-    const next = children.get(node.id) || [];
-    if (next.length === 0) {
-      chains.push(prefix);
-      return;
-    }
-    for (const child of next) walk(child, [...prefix, child], nextSeen);
-  };
-  const start = roots.length > 0 ? roots : group;
-  for (const root of start) walk(root, [root], new Set());
+  const path = [];
+  // 单条可复用路径，只在叶节点复制。避免深链递归溢栈和逐层复制前缀。
+  while (stack.length) {
+    const { item, depth } = stack.pop();
+    path[depth] = item;
+    const next = children.get(item);
+    if (!next) chains.push(path.slice(0, depth + 1));
+    else for (const child of next.sort(byTime).reverse()) stack.push({ item: child, depth: depth + 1 });
+  }
   return chains;
 }

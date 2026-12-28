@@ -40,6 +40,7 @@ export const WorkflowView = ({
   onChangeWorkflows,
   lang = 'zh',
   onPush,
+  canPlace = true,
   onJump,
   onSay,
   availableAssets = [],
@@ -172,8 +173,8 @@ export const WorkflowView = ({
     if (!active || !step) return;
     const prompt = compileStepPrompt(active, step.id);
     if (!prompt) return;
-    if (step.status === 'todo') updateStep(step.id, { status: 'running' });
-    onPush?.(prompt, `${active.name} · ${step.title}`);
+    const placed = onPush?.(prompt, `${active.name} · ${step.title}`);
+    if (placed && step.status === 'todo') updateStep(step.id, { status: 'running' });
   };
 
   const runWholeWorkflow = () => {
@@ -391,7 +392,7 @@ export const WorkflowView = ({
               </div>
               <div className="wrc-wf-hero-ops">
                 <button type="button" className="wrc-refresh-btn wrc-btn-primary" onClick={runWholeWorkflow}>
-                  {lang === 'en' ? 'Push Pipeline to Chat' : '整条推到对话框'}
+                  {canPlace ? (lang === 'en' ? 'Add workflow to draft' : '整条写入草稿') : (lang === 'en' ? 'Copy workflow' : '复制整条流程')}
                 </button>
                 <button type="button" className="wrc-refresh-btn" onClick={() => setAddingStep(v => !v)}>
                   + {lang === 'en' ? 'Add Step' : '添加节点'}
@@ -578,7 +579,7 @@ export const WorkflowView = ({
                           className="wrc-refresh-btn wrc-btn-primary"
                           onClick={() => runStep(step)}
                         >
-                          {lang === 'en' ? 'Run Step' : '执行此步'}
+                          {canPlace ? (lang === 'en' ? 'Add step to draft' : '写入此步') : (lang === 'en' ? 'Copy step' : '复制此步')}
                         </button>
                         {linkMeta && (
                           <button

@@ -2,51 +2,8 @@ import React, { useEffect } from 'react';
 
 import { CloseIcon } from './icons.js';
 
-export const SpecsModal = ({
-  open,
-  onClose,
-  lang = 'zh',
-  t,
-  modelDisplayName,
-  QUALITY_EN,
-  MODE_EN,
-  specsEnabled,
-  onToggleEnabled,
-  imgLocked,
-  onToggleImgLock,
-  vidLocked,
-  onToggleVidLock,
-  imageModels,
-  currentImgModel,
-  imgModelId,
-  onChangeImgModel,
-  imgResVal,
-  imgAspectVal,
-  imgQualityVal,
-  imgCountVal,
-  imageCounts,
-  onPatchImgBag,
-  videoModes,
-  currentVidMode,
-  modeModels,
-  currentVidModel,
-  vidModeKey,
-  onChangeVidMode,
-  onChangeVidModel,
-  vidResRows,
-  vidResVal,
-  vidDurVal,
-  vidAspectVal,
-  vidSoundVal,
-  vidCountVal,
-  vidDraftVal,
-  vidEraseVal,
-  videoAspects,
-  videoCounts,
-  onPatchVidBag,
-  imgPreview,
-  vidPreview,
-}) => {
+export const SpecsModal = ({ open, onClose, lang, t, specs }) => {
+  const { enabled: specsEnabled, setEnabled: onToggleEnabled, image, video } = specs;
   useEffect(() => {
     if (!open) return undefined;
     const onKey = (event) => {
@@ -107,162 +64,34 @@ export const SpecsModal = ({
         </div>
 
         <div className="wrc-specs-grid" data-dimmed={!specsEnabled ? '1' : '0'}>
-          <section className="wrc-node">
-            <div className="wrc-node-head">
-              <strong className="wrc-node-name">{t('imageNode')}</strong>
-              <button
-                type="button"
-                className="wrc-lock-btn"
-                data-on={imgLocked ? '1' : '0'}
-                onClick={onToggleImgLock}
-              >
-                {imgLocked ? t('locked') : t('lock')}
-              </button>
-            </div>
-            <div className="wrc-node-fields wrc-node-fields--image">
-              <label>
-                <span>{t('fieldModel')}</span>
-                <select value={currentImgModel?.id || imgModelId} disabled={imgLocked} onChange={e => onChangeImgModel(e.target.value)}>
-                  {imageModels.map(m => (
-                    <option key={m.id} value={m.id}>{modelDisplayName(m.name, lang)}</option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                <span>{t('fieldRes')}</span>
-                <select value={imgResVal} disabled={imgLocked} onChange={e => onPatchImgBag({ resolution: e.target.value })}>
-                  {(currentImgModel?.resolutions || []).map(r => (
-                    <option key={r.value} value={String(r.value)}>{r.label}</option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                <span>{t('fieldAspect')}</span>
-                <select value={imgAspectVal} disabled={imgLocked} onChange={e => onPatchImgBag({ aspect: e.target.value })}>
-                  {(currentImgModel?.aspects || []).map(a => (
-                    <option key={a} value={a}>{a}</option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                <span>{t('fieldQuality')}</span>
-                <select value={imgQualityVal} disabled={imgLocked} onChange={e => onPatchImgBag({ quality: e.target.value })}>
-                  {(currentImgModel?.qualities || []).map((q) => {
-                    const v = typeof q === 'object' ? q.value : q;
-                    const label = isEn ? (QUALITY_EN[v] || q.label || v) : (q.label || v);
-                    return <option key={v} value={String(v)}>{label}</option>;
-                  })}
-                </select>
-              </label>
-              <label>
-                <span>{t('fieldImgCount')}</span>
-                <select value={imgCountVal} disabled={imgLocked} onChange={e => onPatchImgBag({ count: e.target.value })}>
-                  {imageCounts.map(c => (
-                    <option key={c} value={String(c)}>{c}</option>
-                  ))}
-                </select>
-              </label>
-            </div>
-          </section>
-
-          <section className="wrc-node">
-            <div className="wrc-node-head">
-              <strong className="wrc-node-name">{t('videoNode')}</strong>
-              <button
-                type="button"
-                className="wrc-lock-btn"
-                data-on={vidLocked ? '1' : '0'}
-                onClick={onToggleVidLock}
-              >
-                {vidLocked ? t('locked') : t('lock')}
-              </button>
-            </div>
-            <div className="wrc-node-fields wrc-node-fields--video">
-              <label>
-                <span>{t('fieldMode')}</span>
-                <select value={currentVidMode?.mode || vidModeKey} disabled={vidLocked} onChange={e => onChangeVidMode(e.target.value)}>
-                  {videoModes.map(m => (
-                    <option key={m.mode} value={m.mode}>{isEn ? (MODE_EN[m.mode] || m.label) : m.label}</option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                <span>{t('fieldModel')}</span>
-                <select value={currentVidModel?.id || ''} disabled={vidLocked} onChange={e => onChangeVidModel(e.target.value)}>
-                  {modeModels.map(m => (
-                    <option key={m.id} value={m.id}>{modelDisplayName(m.name, lang)}</option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                <span>{t('fieldRes')}</span>
-                <select value={vidResVal} disabled={vidLocked} onChange={e => onPatchVidBag({ resolution: e.target.value })}>
-                  {vidResRows.map(r => (
-                    <option key={r.value} value={String(r.value)}>{r.label}</option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                <span>{t('fieldDuration')}</span>
-                <select value={vidDurVal} disabled={vidLocked} onChange={e => onPatchVidBag({ duration: e.target.value })}>
-                  {(currentVidModel?.durations || []).map(d => (
-                    <option key={d} value={String(d)}>{t('secUnit')(d)}</option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                <span>{t('fieldAspect')}</span>
-                <select value={vidAspectVal} disabled={vidLocked} onChange={e => onPatchVidBag({ aspect: e.target.value })}>
-                  {videoAspects.map(a => (
-                    <option key={a} value={a}>{a}</option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                <span>{t('fieldVidCount')}</span>
-                <select value={vidCountVal} disabled={vidLocked} onChange={e => onPatchVidBag({ count: e.target.value })}>
-                  {videoCounts.map(c => (
-                    <option key={c} value={String(c)}>{c}</option>
-                  ))}
-                </select>
-              </label>
-              {currentVidModel?.sound && (
-                <label>
-                  <span>{t('fieldSound')}</span>
-                  <select value={vidSoundVal} disabled={vidLocked} onChange={e => onPatchVidBag({ sound: e.target.value })}>
-                    <option value="1">{t('soundOn')}</option>
-                    <option value="0">{t('soundOff')}</option>
-                  </select>
-                </label>
-              )}
-              {currentVidModel?.draft && (
-                <label>
-                  <span>{t('fieldDraft')}</span>
-                  <select value={vidDraftVal} disabled={vidLocked} onChange={e => onPatchVidBag({ draft: e.target.value })}>
-                    <option value="0">{t('draftFinal')}</option>
-                    <option value="1">{t('draftSample')}</option>
-                  </select>
-                </label>
-              )}
-              {currentVidModel?.erase && (
-                <label>
-                  <span>{t('fieldErase')}</span>
-                  <select value={vidEraseVal} disabled={vidLocked} onChange={e => onPatchVidBag({ erase: e.target.value })}>
-                    <option value="0">{t('eraseKeep')}</option>
-                    <option value="1">{t('eraseRemove')}</option>
-                  </select>
-                </label>
-              )}
-            </div>
-          </section>
+          {[image, video].map(({ kind, fields, locked, toggle }) => (
+            <section className="wrc-node" key={kind}>
+              <div className="wrc-node-head">
+                <strong className="wrc-node-name">{t(kind + 'Node')}</strong>
+                <button type="button" className="wrc-lock-btn" data-on={locked ? '1' : '0'} onClick={toggle}>
+                  {t(locked ? 'locked' : 'lock')}
+                </button>
+              </div>
+              <div className={`wrc-node-fields wrc-node-fields--${kind}`}>
+                {fields.map(({ key, label, options, value, change }) => (
+                  <label key={key}>
+                    <span>{label}</span>
+                    <select value={value} disabled={locked} onChange={e => change(e.target.value)}>
+                      {options.map(row => <option key={row.value} value={row.value}>{row.label}</option>)}
+                    </select>
+                  </label>
+                ))}
+              </div>
+            </section>
+          ))}
         </div>
 
         <div className="wrc-specs-preview">
           <strong>{isEn ? 'Output Suffix Preview' : '追加文本预览'}</strong>
           {specsEnabled ? (
             <>
-              <code>{imgPreview}</code>
-              <code>{vidPreview}</code>
+              <code>{image.preview}</code>
+              <code>{video.preview}</code>
             </>
           ) : (
             <small>{isEn ? 'Disabled — prompts will be sent verbatim without parameter suffixes.' : '当前已关闭 — 推送时仅发送干净的提示词文本。'}</small>

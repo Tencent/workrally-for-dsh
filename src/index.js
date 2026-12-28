@@ -3,6 +3,7 @@
  * 随插件注册 WorkRally MCP（登录一次，之后自动续期），
  * 工作台展示原生 DSH 会话产生的 WorkRally 任务与成果；这里不提交生成。
  */
+import { readBody } from './readBody.js';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { CALLBACK_PATH, callbackPage, createAccount } from './account.js';
@@ -76,35 +77,6 @@ const hostView = (ctx, account) => ({
   get agents() { return service(ctx, 'agents'); },
   get sessions() { return service(ctx, 'sessions'); },
   account,
-});
-
-const readBody = req => new Promise((resolve, reject) => {
-  const chunks = [];
-  let size = 0;
-  let settled = false;
-  const finish = (error, value) => {
-    if (settled) return;
-    settled = true;
-    if (error) reject(error);
-    else resolve(value);
-  };
-  req.on('data', (chunk) => {
-    size += chunk.length;
-    if (size > 4096) {
-      finish(Object.assign(new Error('内容过长'), { status: 413 }));
-      req.destroy();
-      return;
-    }
-    chunks.push(chunk);
-  });
-  req.on('end', () => {
-    try {
-      finish(null, JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'));
-    } catch {
-      finish(Object.assign(new Error('请求不是 JSON'), { status: 400 }));
-    }
-  });
-  req.on('error', error => finish(error));
 });
 
 /** 本机宿主准入。DSH 0.3 的 admit 返回 { peer } 或 { rejection }，空结果不算放行。 */
@@ -181,7 +153,7 @@ export const createStudioHandler = ctx => async (req, res) => {
     sendJson(res, rejected.status, { error: rejected.error });
     return;
   }
-  const isJson = String(req.headers?.['content-type'] || '').toLowerCase().startsWith('application/json');
+  const isJson = String(req.headers?.['content-type'] || '').split(';', 1)[0].trim().toLowerCase() === 'application/json';
   const loginOptionsFrom = (body) => {
     const options = {};
     if (typeof body?.openInClient === 'boolean') options.openInClient = body.openInClient;
@@ -191,31 +163,12 @@ export const createStudioHandler = ctx => async (req, res) => {
     if (rawOrigin) options.callbackBaseUrl = rawOrigin;
     return options;
   };
-  if (method === 'POST' && url.pathname === '/workrally/account/login') {
-    if (!isJson) {
-      sendJson(res, 415, { error: 'json required' });
-      return;
-    }
-    if (!ctx.account) {
-      sendJson(res, 503, { error: 'account unavailable' });
-      return;
-    }
-    const body = await readBody(req);
-    sendJson(res, 200, await ctx.account.login(loginOptionsFrom(body)));
-    return;
-  }
-  if (method === 'POST' && url.pathname === '/workrally/account/relogin') {
-    if (!isJson) {
-      sendJson(res, 415, { error: 'json required' });
-      return;
-    }
-    if (!ctx.account) {
-      sendJson(res, 503, { error: 'account unavailable' });
-      return;
-    }
-    const body = await readBody(req);
-    sendJson(res, 200, await ctx.account.relogin(loginOptionsFrom(body)));
-    return;
+  const accountAction = method === 'POST' && /^\/workrally\/account\/(login|relogin)$/.exec(url.pathname)?.[1];
+  if (accountAction) {
+    if (!isJson) return sendJson(res, 415, { error: 'json required' });
+    if (!ctx.account) return sendJson(res, 503, { error: 'account unavailable' });
+    const options = loginOptionsFrom(await readBody(req));
+    return sendJson(res, 200, await ctx.account[accountAction](options));
   }
   if (method === 'POST' && url.pathname === '/workrally/canvases') {
     if (!isJson) {

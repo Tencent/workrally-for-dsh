@@ -3,15 +3,20 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { withUserAgent } from './account.js';
+import { assetUrl, firstId, followMedia, isMediaUrl as isAllowedGalleryMediaUrl, readMedia } from './media.js';
 import { buildLineage } from './lineage.js';
 import { isGenerationTool, isObservedTool, normalizeToolResult, workrallyTool } from './mcp.js';
 
-const MEDIA_HOSTS = new Set(['workrally.qq.com', 'cdn.workrally.qq.com', 'zenvideo-pro.gtimg.com', 'zenvideo.gtimg.com']);
 const FILE_LIMIT = 128 * 1024 * 1024;
 const ASSET_KEYS = new Set(['assets', 'output_assets', 'outputAssets']);
 const SOURCE_KEYS = /^(?:references?|reference_(?:assets?|images?|urls?|asset_ids?)|first_frame_(?:url|asset_id)|last_frame_(?:url|asset_id)|single_image_url|image_urls?|source_(?:url|asset_id)|init_image)$/;
-const items = [];
+let items = [];
+// 仅索引当前内存快照，按需构建单会话任务表，避免每个任务都扫描整个片库。
+let sessions;
+const tasks = new Map();
+const bySession = () => (sessions ??= Map.groupBy(items, item => item.sessionId));
+const sessionItems = id => bySession().get(id) || [];
+const invalidate = () => { sessions = null; tasks.clear(); };
 const downloads = new Set();
 let storeFile = null;
 let writable = true;
@@ -19,27 +24,20 @@ let filesDir = null;
 let mediaFetcher = globalThis.fetch;
 
 /** 同目录原子替换，避免退出或中断损坏清单。 */
-export const writeStore = (file, data) => {
-  if (!file) return;
+const atomicWrite = (file, bytes) => {
   mkdirSync(dirname(file), { recursive: true });
   const temporary = `${file}.${randomUUID()}.tmp`;
   try {
-    writeFileSync(temporary, JSON.stringify(data), { mode: 0o600 });
+    writeFileSync(temporary, bytes, { mode: 0o600 });
     renameSync(temporary, file);
   } finally {
     if (existsSync(temporary)) unlinkSync(temporary);
   }
 };
 
-export const isAllowedGalleryMediaUrl = (value) => {
-  try {
-    const url = new URL(value);
-    return url.protocol === 'https:' && MEDIA_HOSTS.has(url.hostname) && !url.username && !url.password
-      && (!url.port || url.port === '443');
-  } catch {
-    return false;
-  }
-};
+export const writeStore = (file, data) => { if (file) atomicWrite(file, JSON.stringify(data)); };
+
+export { isAllowedGalleryMediaUrl };
 
 /** 任务回执里的 /s/ 短链是分享页，会过期并返回 HTML，不能当作图片或视频地址。 */
 export const isShareMediaUrl = (value) => {
@@ -55,13 +53,17 @@ export const isDirectMediaUrl = value => isAllowedGalleryMediaUrl(value) && !isS
 
 const safeFileName = value => typeof value === 'string' && /^[\w-][\w.-]*$/.test(value) ? value : '';
 const clone = value => JSON.parse(JSON.stringify(value));
-let storeMtime = 0;
-export const configureGalleryStore = (file) => { storeFile = file; writable = true; };
-export const resetGallery = () => { items.length = 0; };
+let storeStamp;
+const fileStamp = () => {
+  const { ino, mtimeNs, size } = statSync(storeFile, { bigint: true });
+  return `${ino}:${mtimeNs}:${size}`;
+};
+export const configureGalleryStore = (file) => { storeFile = file; storeStamp = null; writable = true; };
+export const resetGallery = () => { items = []; invalidate(); };
 const saveGallery = () => {
-  if (!writable) return;
+  if (!writable || !storeFile) return;
   writeStore(storeFile, { version: 2, items });
-  try { storeMtime = statSync(storeFile).mtimeMs; } catch { /* 读不到时间时下次再判 */ }
+  try { storeStamp = fileStamp(); } catch { /* 读不到时间时下次再判 */ }
 };
 
 /**
@@ -70,9 +72,8 @@ const saveGallery = () => {
  */
 export const loadGallery = (file, legacyFile) => {
   const home = process.env.DSH_HOME || join(homedir(), '.dsh');
-  storeFile = file || join(home, 'workrally-gallery-v2.json');
-  items.length = 0;
-  writable = true;
+  configureGalleryStore(file || join(home, 'workrally-gallery-v2.json'));
+  resetGallery();
   const source = existsSync(storeFile) ? storeFile : legacyFile || (file ? '' : join(home, 'workrally-gallery.json'));
   if (!source || !existsSync(source)) return;
   try {
@@ -96,7 +97,7 @@ export const loadGallery = (file, legacyFile) => {
     if (source === storeFile) writable = false;
     throw error;
   }
-  try { storeMtime = statSync(storeFile).mtimeMs; } catch { storeMtime = 0; }
+  try { storeStamp = fileStamp(); } catch { storeStamp = null; }
 };
 
 /**
@@ -104,22 +105,14 @@ export const loadGallery = (file, legacyFile) => {
  * 解析失败时保留当前内存清单，不影响正在展示的片库。
  */
 export const reloadGalleryIfChanged = () => {
-  if (!storeFile || !existsSync(storeFile)) return false;
+  if (!storeFile) return false;
+  const backup = items;
   try {
-    const mtime = statSync(storeFile).mtimeMs;
-    if (mtime === storeMtime) return false;
-    const backup = items.slice();
-    const previousWritable = writable;
-    try {
-      loadGallery(storeFile);
-    } catch {
-      items.length = 0;
-      items.push(...backup);
-      writable = previousWritable;
-      return false;
-    }
+    if (fileStamp() === storeStamp) return false;
+    loadGallery(storeFile);
     return true;
   } catch {
+    items = backup;
     return false;
   }
 };
@@ -144,19 +137,19 @@ const publicItem = item => ({
 });
 
 export const listGallery = sessionId => typeof sessionId === 'string' && sessionId
-  ? items.filter(item => item.sessionId === sessionId).map(publicItem) : [];
-export const gallerySessions = () => [...new Set(items.map(item => item.sessionId).filter(Boolean))];
+  ? sessionItems(sessionId).map(publicItem) : [];
+export const gallerySessions = () => [...bySession().keys()].filter(Boolean);
 export const listLineage = sessionId => buildLineage(listGallery(sessionId));
-export const hasGalleryUrl = (url, sessionId) => items.some(item => item.url === url && item.sessionId === sessionId);
+export const hasGalleryUrl = (url, sessionId) => sessionItems(sessionId).some(item => item.url === url);
 export const sessionIdFromExec = exec => typeof exec?.agent?.session?.id === 'string' ? exec.agent.session.id : '';
 
 /** 仅保存明确的参考字段，完整保留多参考，不把 prompt 中的 URL 当成血缘。 */
 export const sourceList = (args) => {
-  const sources = [];
-  const add = (value) => {
-    if (Array.isArray(value)) { value.forEach(add); return; }
-    if (typeof value === 'string' && value) sources.push(value);
-    else if (value && typeof value === 'object') sources.push(clone(value));
+  const sources = new Set();
+  const add = (value, depth = 0) => {
+    if (!value || depth > 12) return;
+    if (Array.isArray(value)) value.forEach(entry => add(entry, depth + 1));
+    else if (typeof value === 'string' || typeof value === 'object') sources.add(JSON.stringify(value));
   };
   const walk = (node, depth = 0) => {
     if (!node || typeof node !== 'object' || depth > 12) return;
@@ -166,31 +159,34 @@ export const sourceList = (args) => {
     }
   };
   walk(args);
-  return [...new Map(sources.map(source => [JSON.stringify(source), source])).values()];
+  return Array.from(sources, entry => JSON.parse(entry));
 };
+
 
 /** 只提取结构化资产容器，保留该资产所属的明确 taskId。 */
 export const collectAssets = (payloads) => {
-  const assets = [];
+  const assets = new Map();
   const visit = (node, taskId = '', depth = 0) => {
     if (!node || typeof node !== 'object' || depth > 16) return;
     if (Array.isArray(node)) { node.forEach(item => visit(item, taskId, depth + 1)); return; }
-    const ownTaskId = String(node.task_id || node.taskId || taskId || '');
+    const ownTaskId = firstId(node.task_id, node.taskId, taskId);
     for (const [key, value] of Object.entries(node)) {
       if (ASSET_KEYS.has(key) && Array.isArray(value)) {
         for (const asset of value) {
           const url = asset?.url || asset?.cdn_url || asset?.asset_url;
-          if (!isAllowedGalleryMediaUrl(url)) continue;
+          if (typeof url !== 'string' || !isAllowedGalleryMediaUrl(url)) continue;
           const type = String(asset.media_type || asset.type || '').toLowerCase();
           const mediaType = /video/.test(type) || /\.(mp4|webm|mov)(?:\?|$)/i.test(url) ? 'video'
             : /audio/.test(type) ? 'audio' : /3d|model/.test(type) ? '3d' : 'image';
-          assets.push({ url, mediaType, assetId: String(asset.asset_id || asset.assetId || ''), taskId: String(asset.task_id || asset.taskId || ownTaskId), title: asset.title || '' });
+          const id = firstId(asset.asset_id, asset.assetId);
+          const task = firstId(asset.task_id, asset.taskId, ownTaskId);
+          assets.set(JSON.stringify([task, id, url]), { url, mediaType, assetId: id, taskId: task, title: asset.title || '' });
         }
       } else if (value && typeof value === 'object') visit(value, ownTaskId, depth + 1);
     }
   };
   payloads.forEach(payload => visit(payload));
-  return [...new Map(assets.map(asset => [JSON.stringify([asset.taskId, asset.assetId, asset.url]), asset])).values()];
+  return [...assets.values()];
 };
 
 /**
@@ -203,24 +199,40 @@ export const rememberGeneration = (toolName, args, result, sessionId = '', metad
   const normalized = normalizeToolResult(result);
   if (normalized.error) return [];
   const fromSubmit = isGenerationTool(tool.action);
+  const assets = collectAssets(normalized.payloads);
+  if (!assets.length) return [];
+  const own = fromSubmit ? { prompt: args?.prompt, model: args?.model || args?.provider, sources: sourceList(args), params: args } : {};
+  const scoped = sessionItems(sessionId).filter(item => !item.serverName || item.serverName === tool.serverName);
+  const byId = new Map();
+  const byUrl = new Map();
+  for (let i = scoped.length - 1; i >= 0; i--) {
+    const item = scoped[i];
+    if (item.assetId) byId.set(item.assetId, item);
+    byUrl.set(item.url, item);
+  }
+  invalidate();
   const recorded = [];
-  for (const asset of collectAssets(normalized.payloads)) {
+  const added = [];
+  for (const asset of assets) {
     const taskId = asset.taskId || metadata.taskId || '';
     const known = typeof metadata.lookup === 'function' ? metadata.lookup(tool.serverName, taskId) || {} : {};
     // 同一素材先按 assetId/URL 认领：提交回执与后续查询回执的 taskId 可能一个为空，
     // 只按 taskId 比对会把同一次生成记成两条（一条带提示词、一条只剩素材标题）。
-    const sameScope = entry => entry.sessionId === sessionId
-      && (!entry.serverName || entry.serverName === tool.serverName);
-    let item = items.find(entry => sameScope(entry)
-      && (asset.assetId ? entry.assetId === asset.assetId : entry.url === asset.url));
-    if (!item && taskId) {
-      item = items.find(entry => sameScope(entry) && (entry.taskId || '') === taskId && !entry.assetId);
+    let item = byId.get(asset.assetId);
+    const sameUrl = byUrl.get(asset.url);
+    if (!item && (!asset.assetId || !sameUrl?.assetId)) item = sameUrl;
+    // 一个任务可有多个无编号成果，只有一对一时才能按任务补全资产编号。
+    if (!item && taskId && assets.length === 1 && asset.assetId) {
+      const matches = scoped.filter(entry => entry.taskId === taskId && !entry.assetId);
+      if (matches.length === 1) item = matches[0];
     }
     if (!item) {
       item = { id: randomUUID(), at: new Date().toISOString(), file: '', prompt: '', model: '', sources: [], params: {} };
-      items.unshift(item);
+      added.push(item);
     }
-    const own = fromSubmit ? { prompt: args?.prompt, model: args?.model || args?.provider, sources: sourceList(args), params: args } : {};
+    if (byUrl.get(item.url) === item) byUrl.delete(item.url);
+    byUrl.set(asset.url, item);
+    if (asset.assetId) byId.set(asset.assetId, item);
     const pick = key => (own[key] && (!Array.isArray(own[key]) || own[key].length) ? own[key] : null)
       ?? (known[key] && (!Array.isArray(known[key]) || known[key].length) ? known[key] : null);
     Object.assign(item, {
@@ -235,14 +247,22 @@ export const rememberGeneration = (toolName, args, result, sessionId = '', metad
     });
     recorded.push(publicItem(item));
   }
-  if (recorded.length) saveGallery();
+  if (added.length) items = added.reverse().concat(items);
+  saveGallery();
   return recorded;
 };
 
 /** 任务关联到的成果，只按明确 taskId 匹配。 */
-export const assetsForTask = (sessionId, serverName, taskId) => items
-  .filter(item => item.sessionId === sessionId && item.taskId === taskId && (!item.serverName || item.serverName === serverName))
-  .map(item => ({ id: item.id, assetId: item.assetId || '', url: item.url, src: publicItem(item).src, mediaType: item.mediaType }));
+export const assetsForTask = (sessionId, serverName, taskId) => {
+  if (!tasks.has(sessionId)) {
+    const entries = sessionItems(sessionId);
+    if (!entries.length) return [];
+    tasks.set(sessionId, Map.groupBy(entries, item => item.taskId));
+  }
+  const matches = tasks.get(sessionId).get(taskId) || [];
+  return matches.filter(item => !item.serverName || item.serverName === serverName)
+    .map(item => ({ id: item.id, assetId: item.assetId || '', url: item.url, src: fileSrc(item), mediaType: item.mediaType }));
+};
 
 /** 内容签名决定 MIME，HTML 或冒充图片的错误页绝不缓存。 */
 export const mediaFormat = (bytes) => {
@@ -272,39 +292,14 @@ export const downloadGalleryMedia = async (target, signal) => {
   signal?.addEventListener('abort', abort, { once: true });
   if (signal?.aborted) abort();
   const timer = setTimeout(abort, 120000);
-  let reader;
   try {
-    let url = target;
-    let response;
-    for (let hop = 0; hop <= 4; hop += 1) {
-      if (!isAllowedGalleryMediaUrl(url)) throw new Error('重定向地址不在允许范围内');
-      response = await mediaFetcher(url, { headers: withUserAgent(), redirect: 'manual', signal: controller.signal });
-      if (![301, 302, 303, 307, 308].includes(response.status)) break;
-      const location = response.headers.get('location');
-      await response.body?.cancel();
-      if (!location || hop === 4) throw new Error('媒体重定向次数过多');
-      url = new URL(location, url).href;
-    }
-    if (!response?.ok || !response.body?.getReader) throw new Error('媒体下载失败');
-    reader = response.body.getReader();
-    const declaredSize = Number(response.headers.get('content-length'));
-    if (declaredSize > FILE_LIMIT) throw Object.assign(new Error('媒体文件超过 128 MB'), { status: 413 });
-    const chunks = [];
-    let size = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > FILE_LIMIT) throw Object.assign(new Error('媒体文件超过 128 MB'), { status: 413 });
-      chunks.push(Buffer.from(value));
-    }
-    const bytes = Buffer.concat(chunks, size);
+    const { response } = await followMedia(target, mediaFetcher, controller.signal);
+    const bytes = await readMedia(response, FILE_LIMIT);
     const format = mediaFormat(bytes);
     if (!format) throw new Error('响应不是可识别的图片或视频');
     return { bytes, ...format };
   } finally {
     controller.abort();
-    await reader?.cancel().catch(() => {});
     clearTimeout(timer);
     signal?.removeEventListener('abort', abort);
     downloads.delete(controller);
@@ -315,7 +310,7 @@ export const stopGalleryDownloads = () => { for (const controller of downloads) 
 
 /** 本地文件带会话号时必须匹配所属会话；文件名和内容签名均需验证。 */
 export const readGalleryFile = (id, sessionId) => {
-  const item = items.find(entry => entry.id === id && (!sessionId || entry.sessionId === sessionId) && entry.file);
+  const item = findGalleryItem(id, sessionId);
   if (!item || !filesDir || !safeFileName(item.file)) return null;
   try {
     const path = join(filesDir, item.file);
@@ -328,49 +323,19 @@ export const readGalleryFile = (id, sessionId) => {
   }
 };
 
-const findGalleryItem = (id, sessionId) => items.find(entry => entry.id === id && (!sessionId || entry.sessionId === sessionId));
+const findGalleryItem = (id, sessionId) => (sessionId ? sessionItems(sessionId) : items).find(entry => entry.id === id);
 
 /**
  * 从 asset_detail 回执里取可下载地址。优先 download_url，跳过 /s/ 分享短链。
  * 只采纳与 assetId 对应的那一条，避免把同页其他素材的地址拿来。
  */
-export const pickAssetDownloadUrl = (payloads, assetId) => {
-  const want = String(assetId || '');
-  const ranked = [];
-  const visit = (node, matched, depth) => {
-    if (!node || typeof node !== 'object' || depth > 12) return;
-    if (Array.isArray(node)) {
-      node.forEach(entry => visit(entry, matched, depth + 1));
-      return;
-    }
-    const id = String(node.asset_id || node.assetId || node.id || '');
-    const now = matched || Boolean(want && id === want);
-    const details = node.asset_details && typeof node.asset_details === 'object' ? node.asset_details : null;
-    if (now || !want) {
-      const bag = details || node;
-      const download = bag.download_url || bag.downloadUrl;
-      const page = bag.url || bag.cdn_url || bag.asset_url;
-      if (typeof download === 'string') ranked.push(download);
-      if (typeof page === 'string') ranked.push(page);
-    }
-    for (const [key, value] of Object.entries(node)) {
-      if (key === 'asset_details') continue;
-      if (value && typeof value === 'object') visit(value, now, depth + 1);
-    }
-  };
-  (Array.isArray(payloads) ? payloads : []).forEach(payload => visit(payload, false, 0));
-  return ranked.find(isDirectMediaUrl) || '';
-};
+export const pickAssetDownloadUrl = (payloads, assetId) => assetUrl(payloads, assetId, isDirectMediaUrl);
 
 const storeGalleryMedia = (item, media) => {
   if (!filesDir) return false;
-  mkdirSync(filesDir, { recursive: true });
   const name = safeFileName(`${item.id}.${media.ext}`);
   if (!name) return false;
-  const path = join(filesDir, name);
-  const temporary = `${path}.${randomUUID()}.tmp`;
-  writeFileSync(temporary, media.bytes, { mode: 0o600 });
-  renameSync(temporary, path);
+  atomicWrite(join(filesDir, name), media.bytes);
   item.file = name;
   return true;
 };
@@ -395,29 +360,30 @@ const materializing = new Map();
  * 用调用方提供的解析（通常是 asset_detail）换一条新的下载地址再落盘。
  */
 export const materializeGalleryFile = async (id, sessionId, resolveUrl, signal) => {
+  if (signal?.aborted) return null;
   const ready = readGalleryFile(id, sessionId);
   if (ready) return ready;
-  const key = `${sessionId}\n${id}`;
+  const key = JSON.stringify([sessionId, id]);
   const pending = materializing.get(key);
   if (pending) return pending;
   const job = (async () => {
     const item = findGalleryItem(id, sessionId);
-    if (!item || signal?.aborted) return null;
+    if (!item) return null;
     let media = null;
     if (isDirectMediaUrl(item.url)) {
       try { media = await downloadGalleryMedia(item.url, signal); } catch { media = null; }
     }
-    if (!media && item.assetId && typeof resolveUrl === 'function') {
+    if (!signal?.aborted && !media && item.assetId && typeof resolveUrl === 'function') {
       let fresh = '';
       try { fresh = await resolveUrl({ id: item.id, assetId: item.assetId, sessionId: item.sessionId, serverName: item.serverName || '' }); }
       catch { fresh = ''; }
       // asset_detail 返回的是新签发的 /s/ 短链；它虽然不能直接写进 <img src>，
       // 但服务端跟随 302 后就是真实 CDN 文件，可以下载并落盘。
-      if (isAllowedGalleryMediaUrl(fresh) && fresh !== item.url) {
+      if (!signal?.aborted && isAllowedGalleryMediaUrl(fresh) && fresh !== item.url) {
         try { media = await downloadGalleryMedia(fresh, signal); } catch { media = null; }
       }
     }
-    if (!media) return null;
+    if (!media || signal?.aborted) return null;
     try {
       if (storeGalleryMedia(item, media)) saveGallery();
     } catch {

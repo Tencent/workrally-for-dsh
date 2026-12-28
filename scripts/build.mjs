@@ -62,6 +62,8 @@ export const buildClient = async (outfile = join(LIB, 'client.js')) => {
     external: ['react', 'react/jsx-runtime', 'react-dom', '@deepseek-ai/dsh-client-ui-*'],
     plugins: [lessPlugin(less)],
     legalComments: 'none',
+    charset: 'utf8',
+    minify: true,
     logLevel: 'warning',
     banner: {
       js: `window.__ModuleLoader__.load({id:${JSON.stringify(CLIENT_ID)},factory:function(require){var module={exports:{}};var exports=module.exports;`,
@@ -87,7 +89,7 @@ export const checkClient = (file = join(LIB, 'client.js')) => {
     if (!HOST_PROVIDED.some(rule => (rule instanceof RegExp ? rule.test(id) : rule === id))) {
       throw new Error(`client.js 依赖了宿主未提供的模块：${id}`);
     }
-    return stub;
+    return id === 'react' ? load(id) : stub;
   });
   if (exported.name !== CLIENT_ID) throw new Error(`导出 name 应为 ${CLIENT_ID}，实际为 ${exported.name}`);
   if (!Array.isArray(exported.inject)) throw new Error('导出 inject 必须是数组');

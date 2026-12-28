@@ -2,18 +2,11 @@
  * 模版库：与 WorkRally 首页「作品广场 / 模板合集」同一张无极表（正式环境），
  * 解析出每个合集的模板列表与可直接推入对话输入框的提示词。
  */
-import { withUserAgent } from './account.js';
+import { mediaReader, readText, templateFeed } from './feed.js';
 
 const COLLECTION_SOURCE = 'https://api.wuji.qq.com/x/api/wuji_cache/object?appid=grail_zenanimate'
   + '&schemaid=template_collection_prod&schemakey=ba178851cc6142d590308199c6de395a&size=total';
-const ALLOWED_ORIGINS = new Set(['https://zenvideo.gtimg.com', 'https://zenvideo-pro.gtimg.com']);
-const TTL_MS = 10 * 60_000;
-const TIMEOUT_MS = 10_000;
-
-let cache = null;
-let loading = null;
-
-const readText = value => (typeof value === 'string' ? value.trim() : '');
+const readMediaUrl = mediaReader('https://zenvideo-pro.gtimg.com');
 
 const parseJson = (value) => {
   if (!value) return null;
@@ -22,21 +15,6 @@ const parseJson = (value) => {
     try { return JSON.parse(value); } catch { return null; }
   }
   return null;
-};
-
-const readMediaUrl = (value) => {
-  if (value && typeof value === 'object') return readMediaUrl(value.url || value.path || value.src);
-  const text = readText(value);
-  if (!text) return '';
-  let href = text;
-  if (text.startsWith('//')) href = `https:${text}`;
-  else if (!/^https?:\/\//i.test(text)) href = `https://zenvideo.gtimg.com/${text.replace(/^\/+/, '')}`;
-  try {
-    const url = new URL(href);
-    return ALLOWED_ORIGINS.has(url.origin) && !url.username && !url.password ? url.href : '';
-  } catch {
-    return '';
-  }
 };
 
 const buildPrompt = (item, collectionTitle) => {
@@ -128,30 +106,4 @@ export const parseCollections = (rows) => {
   return out;
 };
 
-const fetchCollections = async (fetchImpl) => {
-  const response = await fetchImpl(COLLECTION_SOURCE, { headers: withUserAgent(), redirect: 'error', signal: AbortSignal.timeout(TIMEOUT_MS) });
-  if (!response.ok) throw new Error(`模版库读取失败（${response.status}）`);
-  const data = await response.json();
-  if (data?.code !== 200) throw new Error('模版库读取失败');
-  return parseCollections(data.data);
-};
-
-export const listCollections = async (fetchImpl = fetch) => {
-  if (cache && Date.now() - cache.at < TTL_MS) return cache.collections;
-  loading ??= fetchCollections(fetchImpl)
-    .then((collections) => {
-      cache = { collections, at: Date.now() };
-      return collections;
-    })
-    .catch((error) => {
-      if (cache) return cache.collections;
-      throw error;
-    })
-    .finally(() => { loading = null; });
-  return loading;
-};
-
-export const resetCollections = () => {
-  cache = null;
-  loading = null;
-};
+export const { read: listCollections, reset: resetCollections } = templateFeed(COLLECTION_SOURCE, '模版库', parseCollections);
